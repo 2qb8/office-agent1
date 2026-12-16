@@ -1,8 +1,8 @@
 Only present while the last Windows run failed; CI removes it
 once the run is green again. No sign-in needed to read this.
 
-Run:    https://github.com/2qb8/office-agent1/actions/runs/49742126411
-Commit: 4c502f55e66a7905d193e19fff8fabea797c2bc9
+Run:    https://github.com/2qb8/office-agent1/actions/runs/49746429984
+Commit: b864f357e5ba0cc3a48b9f211cc7b49e3c0a369c
 
 Steps:
   install=success
