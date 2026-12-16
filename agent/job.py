@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 
-INSTRUCTION_SUFFIXES = {".docx", ".txt", ".md"}
+INSTRUCTION_SUFFIXES = {".docx", ".pdf", ".txt", ".md"}
 
 IGNORED_INSTRUCTION_NAMES = {"instruction_template.docx"}
 
@@ -86,8 +86,8 @@ def find_instruction_file(
 
     if not files:
         raise FileNotFoundError(
-            "No brief found in the job directory. Add one .docx (or .txt "
-            "or .md) describing the job, or create a job with: "
+            "No brief found in the job directory. Add one .docx, .pdf, "
+            ".txt or .md describing the job, or create a job with: "
             "python run.py init <job-dir>"
         )
 

@@ -1256,6 +1256,8 @@ def _headers_produced(
     return None
 
 
+# Briefs arrive in English or in Russian; every list here carries both.
+
 ORDER_DESCENDING_HINTS = (
     "largest",
     "highest",
@@ -1263,6 +1265,11 @@ ORDER_DESCENDING_HINTS = (
     "descending",
     "reverse",
     "most to least",
+    "наибольш",
+    "максимальн",
+    "убыван",
+    "большего к меньшему",
+    "крупнейш",
 )
 
 ORDER_ASCENDING_HINTS = (
@@ -1274,54 +1281,80 @@ ORDER_ASCENDING_HINTS = (
     "alphabetical",
     "earliest",
     "oldest",
+    "наименьш",
+    "минимальн",
+    "возрастан",
+    "меньшего к большему",
+    "алфавит",
 )
 
-ORDER_WORDS = ("sort", "sorted", "order", "ordered", "rank", "ranked")
+ORDER_WORDS = (
+    "sort",
+    "sorted",
+    "order",
+    "ordered",
+    "rank",
+    "ranked",
+    "сортир",
+    "упорядоч",
+    "ранжир",
+)
 
+# "Highest first" asks for an order without the word; the Russian half is
+# "наибольшие первыми" and "начиная с большего".
+ORDER_MARKERS = (
+    "first",
+    " down",
+    " up",
+    "первыми",
+    "первым",
+    "начиная",
+    "сверху",
+    "снизу",
+)
+
+# "per" and "each", and the words that cannot mean anything else.
 GROUP_WORDS = ("per", "each")
 
-# A "by" only asks for groups after one of these: "grouped by", "totals
-# by region", "count by status". After anything else it is usually saying
-# something different — "signed off by the manager", "sorted by date".
+GROUP_STEMS = (
+    "кажд",  # "по каждому клиенту"
+    "разрез",  # "в разрезе регионов"
+)
+
+# A "by" (or the Russian "по") only asks for groups directly after a word
+# that asks for a total: "grouped by", "totals by region", "count by
+# status", "сумма по клиентам", "итоги по регионам". After anything else it
+# usually says something different — "signed off by the manager", "sorted by
+# date", "отчёт по продажам", "сумма отчёта по продажам" — and the brief is
+# left alone.
 GROUP_BY_WORDS = (
     "group",
-    "groups",
-    "grouped",
-    "grouping",
     "total",
-    "totals",
-    "totaled",
-    "totalled",
-    "totaling",
-    "totalling",
     "sum",
-    "sums",
-    "summed",
-    "summing",
     "count",
-    "counts",
-    "counted",
-    "counting",
     "average",
-    "averages",
-    "averaged",
     "avg",
     "mean",
-    "means",
     "median",
-    "maximum",
-    "minimum",
     "max",
     "min",
     "breakdown",
     "split",
     "tally",
-    "tallied",
     "subtotal",
-    "subtotals",
     "aggregate",
-    "aggregated",
+    "сумм",
+    "итог",
+    "количеств",
+    "средн",
+    "подсчит",
+    "счет",
+    "счёт",
+    "разбивк",
+    "группир",
 )
+
+GROUP_MARKERS = ("by", "по")
 
 
 def _requested_order(text: str) -> bool | None:
@@ -1342,7 +1375,7 @@ def _requested_order(text: str) -> bool | None:
         asked = any(
             word in lowered
             for word in ORDER_DESCENDING_HINTS + ORDER_ASCENDING_HINTS
-        ) and any(word in lowered for word in ("first", " down", " up"))
+        ) and any(word in lowered for word in ORDER_MARKERS)
 
     if not asked:
         return None
@@ -1357,23 +1390,39 @@ def _requested_order(text: str) -> bool | None:
     return None
 
 
-def _requested_groups(text: str) -> bool:
-    """Does the brief ask for one row per group? ("per region", "totals by client")
+def _starts_with_any(word: str, stems: tuple[str, ...]) -> bool:
+    """Does this word begin with one of these stems? ("итоги" → "итог")"""
 
-    "per" and "each" are unambiguous. "by" is not, so it only counts after a
-    word that asks for a total: "signed off by the manager" or "sorted by
-    date" reads as no grouping at all, and the brief is left alone.
+    return any(word.startswith(stem) for stem in stems)
+
+
+def _requested_groups(text: str) -> bool:
+    """Does the brief ask for one row per group? ("per region", "сумма по клиенту")
+
+    "per", "each", "каждый" and "в разрезе" are unambiguous. "by" and "по"
+    are not, so they only count directly after a word that asks for a
+    total: "signed off by the manager", "sorted by date", "отчёт по
+    продажам" and "сумма отчёта по продажам" read as no grouping at all,
+    and the brief is left alone.
     """
 
-    words = re.findall(r"[a-z']+", (text or "").lower())
+    words = re.findall(r"[a-zа-яё']+", (text or "").lower())
 
     if any(word in GROUP_WORDS for word in words):
         return True
 
-    return any(
-        word == "by" and index > 0 and words[index - 1] in GROUP_BY_WORDS
-        for index, word in enumerate(words)
-    )
+    if any(_starts_with_any(word, GROUP_STEMS) for word in words):
+        return True
+
+    for index, word in enumerate(words):
+        if word not in GROUP_MARKERS or index == 0:
+            continue
+
+        # "сумма по клиентам": the total is the word just before.
+        if _starts_with_any(words[index - 1], GROUP_BY_WORDS):
+            return True
+
+    return False
 
 
 def _sorts_this(

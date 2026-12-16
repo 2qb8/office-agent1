@@ -161,6 +161,31 @@ status" — so "total the units, signed off by the manager" keeps its one-row
 total instead of spending a repair call on a group the brief never wanted.
 "sorted by date" is read the same way: no grouping.
 
+## Russian briefs
+
+The briefs the agent actually gets are mostly Russian, so both checks read
+Russian as well as English. The order check takes "сортировать"/
+"отсортировать", "упорядочить" and "ранжировать" as the ask, with "по
+убыванию", "от большего к меньшему", "наибольший", "максимальный" and
+"крупнейший" as descending and "по возрастанию", "от меньшего к большему",
+"наименьший", "минимальный" and "по алфавиту" as ascending; "наибольшие
+первыми" without an order word still counts, through the marker list. The
+grouping check takes "каждый" and "в разрезе" as unambiguous, and "по" only
+directly after a total word, so "сумма по клиентам", "итоги по регионам"
+and "количество по статусам" ask for groups while "отчёт по продажам",
+"сумма отчёта по продажам", "сумма, посчитанная по правилам" and
+"отсортируй по дате" do not. The planner prompt names the
+Russian forms of the aggregate and filter sentences and says that a Russian
+brief means Russian headings and labels, with sheet and column names kept as
+the profile spells them.
+
+Both were checked with unit tests and with a short bundled-3B run: on the
+Russian invoice brief the model planned the grouping and the descending sort
+itself with no repair, and on a Russian grouping brief that left out
+`group_by` one revision fixed the plan. The Russian contact brief still fails
+on the same `$contacts_inspect.headers` reference from `text.read` as its
+English version, so it hits the early stop.
+
 ## What is still the limit
 
 - **The shipped example never passes.** Both models write the DOCX table step

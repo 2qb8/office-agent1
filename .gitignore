@@ -6,6 +6,11 @@ jobs/**/output/
 jobs/*/state.json
 jobs/*/run.log
 jobs/*/report.json
+jobs/*/work/
+jobs/*/classes/
+jobs/*/evidence/
+jobs/*/lib/
+jobs/*/report-spec.json
 examples/*/output/
 examples/*/evidence/
 examples/*/state.json

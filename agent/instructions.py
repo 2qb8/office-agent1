@@ -65,6 +65,37 @@ def read_text_file(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig")
 
 
+def read_pdf(path: Path) -> str:
+    """Extract the text of a PDF instruction, page by page."""
+
+    path = Path(path).resolve()
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Instruction file not found: {path}"
+        )
+
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:  # pragma: no cover - install problem
+        raise ValueError(
+            "Reading a PDF instruction needs the 'pypdf' package: "
+            "pip install pypdf"
+        ) from exc
+
+    reader = PdfReader(str(path))
+
+    parts: list[str] = []
+
+    for number, page in enumerate(reader.pages, start=1):
+        text = (page.extract_text() or "").strip()
+
+        if text:
+            parts.append(f"--- страница {number} ---\n{text}")
+
+    return "\n".join(parts)
+
+
 def read_document(path: Path) -> str:
     """Read an instruction document of any supported format."""
 
@@ -74,6 +105,9 @@ def read_document(path: Path) -> str:
 
     if suffix == ".docx":
         return read_docx(path)
+
+    if suffix == ".pdf":
+        return read_pdf(path)
 
     if suffix in TEXT_SUFFIXES:
         return read_text_file(path)
@@ -86,5 +120,5 @@ def read_document(path: Path) -> str:
 
     raise ValueError(
         "Unsupported instruction format "
-        f"'{suffix}'. Use .docx or .txt."
+        f"'{suffix}'. Use .docx, .pdf or .txt."
     )

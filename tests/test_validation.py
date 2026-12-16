@@ -104,7 +104,7 @@ class ValidationTests(unittest.TestCase):
         message = self.rejection(
             "steps:\n"
             "  - id: a\n"
-            "    tool: pdf\n"
+            "    tool: ghost\n"
             "    action: merge\n"
             "    arguments: {}\n"
         )

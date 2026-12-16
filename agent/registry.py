@@ -23,8 +23,11 @@ class ToolRegistry:
 def build_registry() -> ToolRegistry:
     """The registry every entry point uses: the command line and the window."""
 
+    from tools.code import CodeTool
     from tools.excel import ExcelTool
     from tools.filesystem import FilesystemTool
+    from tools.pdf import PdfTool
+    from tools.report import ReportTool
     from tools.screenshot import ScreenshotTool
     from tools.table import TableTool
     from tools.text import TextTool
@@ -39,6 +42,9 @@ def build_registry() -> ToolRegistry:
         TableTool(),
         FilesystemTool(),
         ScreenshotTool(),
+        PdfTool(),
+        CodeTool(),
+        ReportTool(),
     ):
         registry.register(tool)
 

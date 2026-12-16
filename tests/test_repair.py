@@ -20,6 +20,7 @@ from agent.runtime import (
     AgentRuntime,
     PlanValidationError,
     _is_repairable,
+    _requested_groups,
 )
 
 
@@ -192,6 +193,16 @@ class RepairTestCase(unittest.TestCase):
 GROUPED_BRIEF = (
     "Total the units per region from inputs/sales.xlsx, worksheet Sales,\n"
     "and write the totals to output/totals.txt."
+)
+
+RUSSIAN_GROUPED_BRIEF = (
+    "Сумма по клиентам из inputs/sales.xlsx, лист Sales,\n"
+    "запиши итоги в output/totals.txt."
+)
+
+RUSSIAN_UNGROUPED_BRIEF = (
+    "Отчёт по продажам: сложи единицы из inputs/sales.xlsx, лист Sales,\n"
+    "и запиши итог в output/totals.txt."
 )
 
 
@@ -420,6 +431,40 @@ class UngroupedAggregateTests(RepairTestCase):
         self.assertEqual(self.saved_plan()["revisions"], [])
         self.assertTrue((self.job / "output" / "totals.txt").is_file())
 
+    def test_a_russian_brief_asking_for_groups_turns_it_back(self):
+        self.write_brief(RUSSIAN_GROUPED_BRIEF)
+
+        llm = ScriptedLLM(
+            aggregate_plan(group_by=False),
+            aggregate_plan(group_by=True),
+        )
+
+        runtime, state = self.run_job(llm)
+
+        self.assertEqual(state.status.value, "success")
+        self.assertEqual(len(llm.prompts), 2)
+        self.assertIn("no group_by", llm.text_at(1))
+        self.assertIn("one row per group", llm.text_at(1))
+
+        saved = self.saved_plan()
+
+        self.assertEqual(len(saved["revisions"]), 1)
+        self.assertEqual(saved["steps"][1]["arguments"]["group_by"], "Region")
+
+    def test_a_russian_po_that_is_not_a_grouping_is_left_alone(self):
+        # "Отчёт по продажам" says what the job is about, not that it needs
+        # one row per group: the single total is the plan the brief asked for.
+        self.write_brief(RUSSIAN_UNGROUPED_BRIEF)
+
+        llm = ScriptedLLM(aggregate_plan(group_by=False))
+
+        runtime, state = self.run_job(llm)
+
+        self.assertEqual(state.status.value, "success")
+        self.assertEqual(len(llm.prompts), 1)
+        self.assertEqual(self.saved_plan()["revisions"], [])
+        self.assertTrue((self.job / "output" / "totals.txt").is_file())
+
     def test_a_revision_that_groups_nothing_again_stops(self):
         self.write_brief(GROUPED_BRIEF)
 
@@ -434,6 +479,33 @@ class UngroupedAggregateTests(RepairTestCase):
         self.assertEqual(len(llm.prompts), 2)
         self.assertEqual(len(self.saved_plan()["revisions"]), 1)
         self.assertIn("with the same error", self.log())
+
+
+class RequestedGroupsTests(unittest.TestCase):
+    """Which "by" and "по" ask for one row per group, in both languages."""
+
+    def test_english_groupings_are_read(self):
+        self.assertTrue(_requested_groups("Totals by client"))
+        self.assertTrue(_requested_groups("grouped by region"))
+        self.assertTrue(_requested_groups("one row per client"))
+        self.assertTrue(_requested_groups("a total for each item"))
+        self.assertFalse(_requested_groups("total the units, signed off by the manager"))
+        self.assertFalse(_requested_groups("sorted by date"))
+
+    def test_russian_groupings_are_read(self):
+        self.assertTrue(_requested_groups("Сумма по клиентам"))
+        self.assertTrue(_requested_groups("Итоги по регионам"))
+        self.assertTrue(_requested_groups("Количество по статусам"))
+        self.assertTrue(_requested_groups("Выручка по каждому клиенту"))
+        self.assertTrue(_requested_groups("В разрезе регионов"))
+        self.assertFalse(_requested_groups("Отчёт по продажам, подписан менеджером"))
+        self.assertFalse(_requested_groups("Отсортируй по дате"))
+
+    def test_a_russian_total_followed_by_po_is_not_a_grouping(self):
+        # The total is not directly before "по": both sentences want one
+        # total, and a group must not be invented for them.
+        self.assertFalse(_requested_groups("Сумма отчёта по продажам"))
+        self.assertFalse(_requested_groups("Сумма, посчитанная по правилам"))
 
 
 class RepairTests(RepairTestCase):

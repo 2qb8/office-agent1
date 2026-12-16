@@ -7,6 +7,7 @@ from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Inches
 
+from agent import docbuild
 from agent.deterministic import save_document
 from agent.metadata import (
     apply_to_document,
@@ -18,7 +19,6 @@ from agent.models import ToolResult
 from tools.base import Tool
 from tools.tabular import (
     TableError,
-    format_cell,
     shape_table,
 )
 
@@ -112,8 +112,13 @@ class WordTool(Tool):
         document = Document()
 
         try:
+            if arguments.get("setup"):
+                docbuild.apply_preset(document, arguments.get("setup"))
+
+            counters = docbuild.count_captions(document)
+
             for element in elements:
-                self._add_element(document, element)
+                self._add_element(document, element, counters)
 
             pin_default_dates(document)
 
@@ -196,8 +201,10 @@ class WordTool(Tool):
         try:
             document = Document(path)
 
+            counters = docbuild.count_captions(document)
+
             for element in elements:
-                self._add_element(document, element)
+                self._add_element(document, element, counters)
 
             if "metadata" in arguments:
                 apply_to_document(
@@ -918,102 +925,17 @@ class WordTool(Tool):
         self,
         document: Document,
         element: dict[str, Any],
+        counters: dict[str, int] | None = None,
     ) -> None:
+        """Render one element; the renderer itself lives in agent.docbuild."""
 
-        if not isinstance(element, dict):
-            raise ValueError(
-                "Each Word element must be an object."
-            )
-
-        element_type = element.get("type")
-
-        if element_type == "heading":
-            document.add_heading(
-                str(element.get("text", "")),
-                level=int(element.get("level", 1)),
-            )
-            return
-
-        if element_type == "paragraph":
-            document.add_paragraph(
-                str(element.get("text", ""))
-            )
-            return
-
-        if element_type == "page_break":
-            document.add_page_break()
-            return
-
-        if element_type in {"bullet_list", "numbered_list"}:
-            items = element.get("items", [])
-
-            if not isinstance(items, list):
-                raise ValueError(
-                    f"'{element_type}' requires an 'items' list."
-                )
-
-            style = (
-                "List Bullet"
-                if element_type == "bullet_list"
-                else "List Number"
-            )
-
-            for item in items:
-                document.add_paragraph(str(item), style=style)
-
-            return
-
-        if element_type == "table":
-            self._add_table(document, element)
-            return
-
-        raise ValueError(
-            f"Unknown Word element type: {element_type}"
+        docbuild.add_element(
+            document,
+            element,
+            counters
+            if counters is not None
+            else docbuild.count_captions(document),
         )
-
-    @staticmethod
-    def _add_table(
-        document: Document,
-        element: dict[str, Any],
-    ) -> None:
-
-        headers = element.get("headers", [])
-        rows = element.get("rows", [])
-
-        if not headers:
-            raise ValueError(
-                "Table requires a non-empty 'headers' list."
-            )
-
-        header_cells = [format_cell(header) for header in headers]
-
-        table = document.add_table(
-            rows=1,
-            cols=len(header_cells),
-        )
-
-        table.style = "Table Grid"
-
-        for index, header in enumerate(header_cells):
-            table.rows[0].cells[index].text = header
-
-        for row in rows:
-
-            if not isinstance(row, (list, tuple)):
-                raise ValueError(
-                    "Each table row must be a list."
-                )
-
-            if len(row) != len(header_cells):
-                raise ValueError(
-                    "Table row length does not match header count: "
-                    f"{len(row)} values for {len(header_cells)} headers."
-                )
-
-            cells = table.add_row().cells
-
-            for index, value in enumerate(row):
-                cells[index].text = format_cell(value)
 
 
 def iter_paragraphs(container):

@@ -152,6 +152,16 @@ class RequestedOrderTests(unittest.TestCase):
         self.assertIsNone(_requested_order("Totals per client, one table."))
         self.assertIsNone(_requested_order("sorted by date"))
 
+    def test_an_order_is_read_from_a_russian_brief(self):
+        self.assertTrue(_requested_order("Отсортируй по убыванию суммы"))
+        self.assertTrue(_requested_order("Сортировка от большего к меньшему"))
+        self.assertTrue(_requested_order("Наибольшие первыми"))
+        self.assertFalse(_requested_order("отсортируй по возрастанию"))
+        self.assertFalse(_requested_order("выведи по алфавиту"))
+        self.assertIsNone(_requested_order("сортировать по дате"))
+        # "первом" is an ordinal, not "first" as an order.
+        self.assertIsNone(_requested_order("В первом столбце наибольшее число"))
+
 
 class OrderIsAddedTests(OrderingTestCase):
     def test_a_missing_sort_is_added_and_the_sort_is_descending(self):
@@ -212,6 +222,33 @@ class OrderIsAddedTests(OrderingTestCase):
         ids = [step["id"] for step in self.saved_plan()["steps"]]
 
         self.assertEqual(ids, ["read", "totals", "write"])
+
+    def test_a_russian_brief_gets_the_sort_it_asks_for(self):
+        (self.job / "instruction.docx").unlink()
+
+        document = Document()
+        document.add_paragraph(
+            "Сумма единиц по регионам из inputs/sales.xlsx, лист Sales:"
+            " отсортируй по убыванию. Запиши в output/totals.txt."
+        )
+        document.save(self.job / "instruction.docx")
+
+        runtime, state = self.run_job(plan())
+
+        self.assertEqual(state.status.value, "success")
+
+        ids = [step["id"] for step in self.saved_plan()["steps"]]
+
+        self.assertEqual(ids, ["read", "totals", "sort_totals", "write"])
+
+        sort = self.saved_plan()["steps"][2]
+
+        self.assertEqual(sort["arguments"]["column"], "sum(Units)")
+        self.assertTrue(sort["arguments"]["descending"])
+
+        text = (self.job / "output" / "totals.txt").read_text(encoding="utf-8")
+
+        self.assertLess(text.index("LatAm"), text.index("EMEA"))
 
     def test_a_plan_that_already_sorts_is_untouched(self):
         runtime, state = self.run_job(plan(sort=True))

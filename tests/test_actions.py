@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -800,6 +802,269 @@ class ScreenshotActionTests(ActionTestBase):
         self.assertFalse(result.success)
 
 
+class PdfActionTests(ActionTestBase):
+    def make_pdf(self, name: str = "brief.pdf") -> Path:
+        from pypdf import PdfWriter
+
+        path = self.root / name
+        writer = PdfWriter()
+        writer.add_blank_page(width=595, height=842)
+
+        with path.open("wb") as handle:
+            writer.write(handle)
+
+        return path
+
+    def test_pdf_read(self):
+        result = self.run_tool("pdf", "read", path=str(self.make_pdf()))
+
+        self.assertEqual(result.data["page_count"], 1)
+        self.assertEqual(result.data["pages"][0]["page"], 1)
+
+    def test_pdf_images(self):
+        result = self.run_tool(
+            "pdf",
+            "images",
+            path=str(self.make_pdf()),
+            output_dir=str(self.root / "pictures"),
+        )
+
+        self.assertEqual(result.data["count"], 0)
+        self.assertTrue((self.root / "pictures").is_dir())
+
+    def test_pdf_inspect(self):
+        result = self.run_tool("pdf", "inspect", path=str(self.make_pdf()))
+
+        self.assertEqual(result.data["page_count"], 1)
+        self.assertEqual(result.data["image_count"], 0)
+
+
+class CodeActionTests(ActionTestBase):
+    def test_code_write(self):
+        path = self.root / "work" / "Hello.java"
+
+        result = self.run_tool(
+            "code",
+            "write",
+            path=str(path),
+            lines=["public class Hello {", "}"],
+        )
+
+        self.assertTrue(path.is_file())
+        self.assertEqual(result.data["line_count"], 2)
+        self.assertIn(
+            "public class Hello {",
+            path.read_text(encoding="utf-8"),
+        )
+
+    def test_code_run(self):
+        result = self.run_tool(
+            "code",
+            "run",
+            command=[sys.executable, "-c", "print('привет')"],
+            cwd=str(self.root),
+        )
+
+        self.assertEqual(result.data["exit_code"], 0)
+        self.assertIn("привет", result.data["stdout"])
+        self.assertTrue(Path(result.data["log_path"]).is_file())
+
+    def test_code_run_reports_a_failure(self):
+        result = self.tool("code").run(
+            "run",
+            {
+                "command": [sys.executable, "-c", "raise SystemExit(3)"],
+                "cwd": str(self.root),
+            },
+        )
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.data["exit_code"], 3)
+
+    def test_code_browser(self):
+        output = self.root / "page.png"
+
+        result = self.tool("code").run(
+            "browser",
+            {"url": "https://example.com", "output_path": str(output)},
+        )
+
+        if result.success:
+            self.assertTrue(output.is_file())
+        else:
+            self.assertIn("playwright", (result.error or "").lower())
+
+    def test_code_browser_hint_for_a_missing_library(self):
+        from tools.code import CodeTool
+
+        hint = CodeTool._browser_hint(
+            RuntimeError(
+                "BrowserType.launch: Target page, context or browser has "
+                "been closed: loading shared libraries"
+            )
+        )
+
+        self.assertIn("playwright install-deps chromium", hint)
+
+    def test_code_browser_hint_for_a_missing_browser(self):
+        from tools.code import CodeTool
+
+        hint = CodeTool._browser_hint(
+            RuntimeError("Executable doesn't exist at /tmp/chrome")
+        )
+
+        self.assertIn("playwright install chromium", hint)
+
+
+class ReportActionTests(ActionTestBase):
+    def make_spec(self) -> dict:
+        source = self.root / "work" / "Hello.java"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("public class Hello {\n}\n", encoding="utf-8")
+
+        return {
+            "title": ["Лабораторная работа"],
+            "sections": [
+                {
+                    "heading": "1. Задание",
+                    "blocks": [
+                        {"type": "paragraph", "text": "Сделать программу."},
+                        {
+                            "type": "code",
+                            "path": str(source),
+                            "caption": "java/Hello.java",
+                        },
+                        {
+                            "type": "image",
+                            "path": str(self.make_image()),
+                            "caption": "Окно программы",
+                        },
+                        {
+                            "type": "table",
+                            "headers": ["Поле", "Тип"],
+                            "rows": [["name", "String"]],
+                            "caption": "Поля класса",
+                        },
+                    ],
+                }
+            ],
+        }
+
+    def test_report_build(self):
+        spec = self.make_spec()
+        path = self.root / "output" / "report.docx"
+
+        result = self.run_tool(
+            "report", "build", spec=spec, output_path=str(path)
+        )
+
+        self.assertEqual(result.data["listings"], 1)
+        self.assertEqual(result.data["figures"], 1)
+        self.assertEqual(result.data["tables"], 1)
+
+        texts = [paragraph.text for paragraph in Document(path).paragraphs]
+
+        self.assertIn("Листинг 1 — java/Hello.java", texts)
+        self.assertIn("Рисунок 1. Окно программы", texts)
+        self.assertIn("Таблица 1 — Поля класса", texts)
+        self.assertIn("public class Hello {", texts)
+
+    def test_report_check(self):
+        spec = self.make_spec()
+        path = self.root / "output" / "report.docx"
+
+        self.run_tool("report", "build", spec=spec, output_path=str(path))
+
+        result = self.run_tool("report", "check", spec=spec, path=str(path))
+        self.assertEqual(result.data["failures"], [])
+
+        source = Path(spec["sections"][0]["blocks"][1]["path"])
+        source.write_text("public class Other {\n}\n", encoding="utf-8")
+
+        result = self.tool("report").run(
+            "check", {"spec": spec, "path": str(path)}
+        )
+
+        self.assertFalse(result.success)
+        self.assertTrue(
+            any("listing" in failure for failure in result.data["failures"])
+        )
+
+    def test_report_append_section(self):
+        spec_path = self.root / "spec.json"
+
+        self.run_tool(
+            "report",
+            "append_section",
+            spec_path=str(spec_path),
+            section={"heading": "1. Задание", "blocks": []},
+        )
+        result = self.run_tool(
+            "report",
+            "append_section",
+            spec_path=str(spec_path),
+            section={"heading": "2. Выводы", "blocks": []},
+        )
+
+        self.assertEqual(result.data["sections"], 2)
+
+        data = json.loads(spec_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            [section["heading"] for section in data["sections"]],
+            ["1. Задание", "2. Выводы"],
+        )
+
+
+class DocBuildTests(ActionTestBase):
+    def test_report_layout_sets_page_and_font(self):
+        path = self.root / "layout.docx"
+
+        self.run_tool(
+            "word",
+            "create_document",
+            output_path=str(path),
+            setup={"preset": "report"},
+            elements=[{"type": "paragraph", "text": "Текст"}],
+        )
+
+        document = Document(path)
+        section = document.sections[0]
+
+        self.assertAlmostEqual(section.left_margin.cm, 3.0, places=1)
+        self.assertAlmostEqual(section.top_margin.cm, 2.0, places=1)
+        self.assertEqual(
+            document.styles["Normal"].font.name,
+            "Times New Roman",
+        )
+        self.assertIn("PAGE", section.footer.paragraphs[0]._p.xml)
+
+    def test_captions_continue_on_append(self):
+        path = self.root / "captions.docx"
+
+        self.run_tool(
+            "word",
+            "create_document",
+            output_path=str(path),
+            elements=[
+                {"type": "caption", "kind": "figure", "text": "Первая"}
+            ],
+        )
+        self.run_tool(
+            "word",
+            "append_elements",
+            path=str(path),
+            elements=[
+                {"type": "caption", "kind": "figure", "text": "Вторая"}
+            ],
+        )
+
+        texts = [paragraph.text for paragraph in Document(path).paragraphs]
+
+        self.assertIn("Рисунок 1. Первая", texts)
+        self.assertIn("Рисунок 2. Вторая", texts)
+
+
 class ActionCoverageTests(unittest.TestCase):
     def test_every_action_is_dispatched(self):
         registry = build_registry()
@@ -824,7 +1089,8 @@ class ActionCoverageTests(unittest.TestCase):
             for name in dir(ActionTestBase) + dir(ExcelActionTests)
             + dir(WordActionTests) + dir(TextActionTests)
             + dir(TableActionTests) + dir(FilesystemActionTests)
-            + dir(ScreenshotActionTests)
+            + dir(ScreenshotActionTests) + dir(PdfActionTests)
+            + dir(CodeActionTests) + dir(ReportActionTests)
             if name.startswith("test_")
         }
 

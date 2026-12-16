@@ -337,7 +337,17 @@ class RegistryTests(unittest.TestCase):
     def test_default_registry_has_every_tool(self):
         self.assertEqual(
             build_registry().list_tools(),
-            ["excel", "filesystem", "screenshot", "table", "text", "word"],
+            [
+                "code",
+                "excel",
+                "filesystem",
+                "pdf",
+                "report",
+                "screenshot",
+                "table",
+                "text",
+                "word",
+            ],
         )
 
 

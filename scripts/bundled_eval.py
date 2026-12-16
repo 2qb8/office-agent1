@@ -421,6 +421,24 @@ CASES = [
 ]
 
 
+# The same two jobs written in Russian, for the plan-level checks that read
+# the brief (an order it asks for, an aggregate that groups nothing). The
+# inputs and the content checks are unchanged.
+RUSSIAN_BRIEFS = {
+    "invoice totals by client": [
+        "Нужна сводка по счетам к совещанию по финансам.",
+        "Сделай книгу с одним листом: сумма по каждому клиенту, "
+        "по убыванию суммы.",
+        "Оставь только таблицу: клиент и сумма.",
+    ],
+    "clean the contact list": [
+        "Почисти список контактов перед рассылкой.",
+        "Удали всех, у кого пустой email, и сохрани очищенный список "
+        "в файл CSV.",
+    ],
+}
+
+
 def unknown_actions(registry, plan) -> list[str]:
     """Actions the plan names that the tool does not have.
 
@@ -455,11 +473,20 @@ def outputs(folder: Path) -> list[str]:
     )
 
 
-def run_case(name: str, build, root: Path, repair: bool = False) -> dict:
+def run_case(
+    name: str,
+    build,
+    root: Path,
+    repair: bool = False,
+    russian: bool = False,
+) -> dict:
     folder = root / name.split(" ")[0]
 
     folder.mkdir(parents=True, exist_ok=True)
     build(folder)
+
+    if russian and name in RUSSIAN_BRIEFS:
+        brief(folder / "instruction.docx", RUSSIAN_BRIEFS[name])
 
     registry = build_registry()
     runtime = AgentRuntime(folder, registry)
@@ -544,7 +571,12 @@ def verdict(item: dict) -> str:
     return "-" if not item["produced"] else "unchecked"
 
 
-def report(results: list[dict], out: Path | None, repair: bool) -> str:
+def report(
+    results: list[dict],
+    out: Path | None,
+    repair: bool,
+    russian: bool = False,
+) -> str:
     valid = sum(1 for item in results if item["valid"])
     produced = sum(1 for item in results if item["produced"])
     checked = sum(1 for item in results if item["verified"] is not None)
@@ -555,6 +587,7 @@ def report(results: list[dict], out: Path | None, repair: bool) -> str:
     lines = [
         f"Bundled model eval — {bundled.MODEL_FILE}",
         f"Repair loop: {'on' if repair else 'off'}",
+        f"Brief language: {'Russian (invoice and contacts)' if russian else 'English'}",
         f"Cases: {total}",
         f"Validated first try:  {valid} of {total} ({valid * 100 // total}%)",
         f"Produced output:      {produced} of {total} "
@@ -618,6 +651,11 @@ def main() -> int:
         default="3b",
         help="Which bundled model to test. Only 3b is bundled.",
     )
+    parser.add_argument(
+        "--russian",
+        action="store_true",
+        help="Write the invoice and contact briefs in Russian.",
+    )
 
     arguments = parser.parse_args()
 
@@ -662,6 +700,7 @@ def main() -> int:
                 build,
                 Path(temporary),
                 repair=arguments.repair,
+                russian=arguments.russian,
             )
             results.append(result)
             print(
@@ -670,7 +709,12 @@ def main() -> int:
                 flush=True,
             )
 
-    text = report(results, arguments.out, arguments.repair)
+    text = report(
+        results,
+        arguments.out,
+        arguments.repair,
+        arguments.russian,
+    )
 
     print()
     print(text, end="")
