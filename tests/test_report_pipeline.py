@@ -3,10 +3,12 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from docx import Document
 from PIL import Image
 
+from agent import ocr
 from agent.report_pipeline import (
     _connection_failure,
     _tasks,
@@ -434,6 +436,162 @@ class DocxAssignmentTests(unittest.TestCase):
 
         self.assertTrue(first.is_file())
         self.assertTrue(first.read_bytes().startswith(b"\x89PNG"))
+
+    def test_ocr_does_not_replace_a_listing_from_the_text(self):
+        picture = self.root / "code.png"
+        Image.new("RGB", (400, 200), "white").save(picture)
+
+        document = Document()
+        document.add_paragraph("Лабораторная работа Тест")
+        document.add_paragraph("1. Написать программу.")
+
+        for line in (
+            "public class Hello {",
+            "  public static void main(String[] args) {",
+            '    System.out.println("from text");',
+            "  }",
+            "}",
+        ):
+            document.add_paragraph(line)
+
+        document.add_picture(str(picture))
+        path = self.root / "with-picture.docx"
+        document.save(path)
+
+        from_image = (
+            'public class Hello {\n'
+            '  public static void main(String[] args) {\n'
+            '    System.out.println("from ocr");\n'
+            "  }\n"
+            "}\n"
+        )
+
+        with patch(
+            "agent.report_pipeline.ocr.recognize",
+            return_value=from_image,
+        ):
+            assignment = read_assignment(path, self.job)
+
+        self.assertEqual(
+            [item["class"] for item in assignment["listings"]],
+            ["Hello"],
+        )
+        self.assertIn("from text", assignment["listings"][0]["code"])
+        self.assertNotIn("ocr", assignment["listings"][0])
+
+
+class OcrListingTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.job = self.root / "job"
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def make_docx(self) -> Path:
+        picture = self.root / "code.png"
+        Image.new("RGB", (400, 200), "white").save(picture)
+
+        document = Document()
+        document.add_paragraph("Лабораторная работа Тест")
+        document.add_paragraph("1. Написать программу.")
+        document.add_paragraph(
+            "Клиент-серверная архитектура — это структура приложений, в которой "
+            "клиенты запрашивают ресурсы у сервера, а сервер отвечает на эти "
+            "запросы."
+        )
+        document.add_picture(str(picture))
+
+        path = self.root / "assignment.docx"
+        document.save(path)
+
+        return path
+
+    def test_a_code_picture_becomes_a_listing(self):
+        code = (
+            "public class Shot {\n"
+            "    public static void main(String[] args) {\n"
+            '        System.out.println("shot");\n'
+            "    }\n"
+            "}\n"
+        )
+
+        with patch(
+            "agent.report_pipeline.ocr.recognize",
+            return_value=code,
+        ):
+            assignment = read_assignment(self.make_docx(), self.job)
+
+        self.assertEqual(
+            [item["class"] for item in assignment["listings"]],
+            ["Shot"],
+        )
+
+        listing = assignment["listings"][0]
+        source = listing["ocr"]
+
+        self.assertEqual(source["page"], 1)
+        self.assertTrue(Path(source["path"]).is_file())
+
+        raw = self.job / "evidence" / "ocr" / (
+            Path(source["path"]).stem + ".txt"
+        )
+
+        self.assertTrue(raw.is_file())
+        self.assertEqual(raw.read_text(encoding="utf-8"), code)
+
+        source_path = self.root / "work" / "Shot.java"
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_text(code, encoding="utf-8")
+
+        spec = compose(
+            assignment,
+            {
+                "files": [{"class": "Shot", "path": str(source_path)}],
+                "compile": {
+                    "command": "javac Shot.java",
+                    "exit_code": 0,
+                    "log_path": "",
+                },
+                "console": {},
+                "runs": [],
+            },
+        )
+        blocks = spec["sections"][3]["blocks"]
+
+        self.assertIn("распознан", blocks[0]["text"])
+        self.assertIn("страница 1", blocks[0]["text"])
+        self.assertEqual(blocks[1]["type"], "code")
+
+        result = build_and_check(spec, self.root / "output" / "report.docx")
+
+        self.assertTrue(result["checked"], result["failures"])
+
+    def test_a_broken_ocr_fragment_is_not_a_listing(self):
+        broken = (
+            "public class Shot {\n"
+            "    public static void main(String[] args) {\n"
+            '        System.out.println("shot");\n'
+        )
+
+        with patch(
+            "agent.report_pipeline.ocr.recognize",
+            return_value=broken,
+        ):
+            assignment = read_assignment(self.make_docx(), self.job)
+
+        self.assertEqual(assignment["listings"], [])
+
+    def test_missing_ocr_is_reported(self):
+        with patch(
+            "agent.report_pipeline.ocr.recognize",
+            side_effect=ocr.OcrUnavailable("install OCR"),
+        ):
+            assignment = read_assignment(self.make_docx(), self.job)
+
+        self.assertEqual(assignment["listings"], [])
+        self.assertEqual(assignment["ocr_errors"], ["install OCR"])
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ from docx import Document
 from docx.oxml.ns import qn
 from docx.table import Table
 
+from agent import ocr
 from agent.registry import build_registry
 
 CODE_STARTS = (
@@ -61,6 +62,10 @@ GENERIC_TITLE = re.compile(r"^Лабораторная работа(?:\s*№\s*[
 CLASS_NAME = re.compile(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)")
 PACKAGE_NAME = re.compile(r"\bpackage\s+([A-Za-z_][\w.]*)\s*;")
 MAIN_METHOD = re.compile(r"\bstatic\s+void\s+main\s*\(")
+JAVA_METHOD = re.compile(
+    r"\w+\s*\([^;{}]*\)\s*(?:throws\s+[^;{}\n]+)?(?:\{|$)",
+    re.MULTILINE,
+)
 CONNECTION_FAILURE = re.compile(
     r"The TCP/IP connection to the host|Connection refused|"
     r"Connection timed out|Communications link failure|"
@@ -608,6 +613,77 @@ def _read_docx(
     return _docx_text(document), _docx_images(document, job)
 
 
+def _ocr_listing_ok(code: str) -> bool:
+    """True when recognized text looks like a complete Java class."""
+
+    lines = [line for line in code.splitlines() if line.strip()]
+
+    return len(lines) >= 4 and bool(JAVA_METHOD.search(code))
+
+
+def _ocr_listings(
+    images: list[dict[str, Any]],
+    job: Path,
+    known_classes: set[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Java listings found only in the assignment's pictures."""
+
+    found: list[dict[str, Any]] = []
+    errors: list[str] = []
+    seen = set(known_classes)
+    directory = job / "evidence" / "ocr"
+
+    for image in images:
+        raw_path = image.get("path")
+
+        if not raw_path:
+            continue
+
+        path = Path(str(raw_path))
+
+        if not path.is_file():
+            continue
+
+        try:
+            text = ocr.recognize(path)
+        except ocr.OcrUnavailable as exc:
+            errors.append(str(exc))
+            break
+        except Exception as exc:
+            errors.append(f"{path.name}: {exc}")
+            continue
+
+        if not text.strip():
+            continue
+
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{path.stem}.txt").write_text(text, encoding="utf-8")
+
+        for listing in java_listings(text):
+            name = listing["class"]
+
+            if name in seen:
+                continue
+
+            # java_listings closes an unclosed block at the end. For a
+            # picture that means a partial or clipped screenshot, not a
+            # complete class, so do not repair it.
+            if listing.get("added_closing_braces"):
+                continue
+
+            if not _ocr_listing_ok(listing["code"]):
+                continue
+
+            listing["ocr"] = {
+                "page": image.get("page"),
+                "path": str(path),
+            }
+            found.append(listing)
+            seen.add(name)
+
+    return found, errors
+
+
 def read_assignment(path: Path, job: Path) -> dict[str, Any]:
     """Text, tasks, listings and pictures of one assignment (PDF or DOCX)."""
 
@@ -640,14 +716,23 @@ def read_assignment(path: Path, job: Path) -> dict[str, Any]:
         pages = read.data["pages"]
         images = extracted.data.get("images", []) if extracted.success else []
 
+    listings = java_listings(text)
+    ocr_listings, ocr_errors = _ocr_listings(
+        images,
+        job,
+        {item["class"] for item in listings},
+    )
+    listings.extend(ocr_listings)
+
     return {
         "path": str(path),
         "title": _title(pages),
         "text": text,
         "tasks": _tasks(text),
         "theory": _theory(text),
-        "listings": java_listings(text),
+        "listings": listings,
         "images": images,
+        "ocr_errors": ocr_errors,
     }
 
 
@@ -734,11 +819,24 @@ def do_work(
     listings = assignment["listings"]
 
     if not listings:
-        raise RuntimeError(
-            "The assignment shows no Java code as text, so there is "
-            "nothing to compile. Code that exists only in a picture has "
-            "to be typed in first."
-        )
+        if assignment.get("images"):
+            reason = (
+                "The assignment shows no complete Java class as text or "
+                "in its pictures."
+            )
+            errors = assignment.get("ocr_errors") or []
+
+            if errors:
+                reason += " " + errors[0]
+            else:
+                reason += (
+                    " A picture with code must be clear and show the "
+                    "whole class."
+                )
+        else:
+            reason = "The assignment shows no Java code as text."
+
+        raise RuntimeError(reason + " Nothing to compile.")
 
     javac = _java_tool("javac")
     java = _java_tool("java")
@@ -1097,9 +1195,25 @@ def compose(
     code_blocks: list[dict[str, Any]] = []
 
     for item in evidence["files"]:
-        added = listings_by_class.get(item["class"], {}).get(
-            "added_closing_braces", 0
-        )
+        listing = listings_by_class.get(item["class"], {})
+        ocr_source = listing.get("ocr")
+
+        if ocr_source:
+            page = ocr_source.get("page")
+            where = f" (страница {page})" if page else ""
+
+            code_blocks.append(
+                {
+                    "type": "paragraph",
+                    "text": (
+                        f"Листинг java/{item['class']}.java распознан по "
+                        f"снимку экрана из методички{where}; возможны "
+                        "ошибки распознавания."
+                    ),
+                }
+            )
+
+        added = listing.get("added_closing_braces", 0)
 
         if added:
             count = (

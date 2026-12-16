@@ -63,6 +63,15 @@ its output in `evidence/program.out`. A listing that opens more blocks than
 it closes gets the missing `}` at its end; the report says so, instead of
 passing the completed file off as a copy of the methodic.
 
+Pictures from the methodic are also read with OCR (`rapidocr` and
+`onnxruntime`, both offline). A picture can add a Java class listing that the
+text does not have. The listing must contain a class declaration, a method,
+and balanced braces; a class name already in the text is kept from the text.
+A closing brace on its own line is often read as `{` by the OCR model, so
+such a line is set by the code around it. Raw OCR text is saved in
+`evidence/ocr/`, and the report says that the listing came from a screenshot
+and its page. Unclear or partial fragments are skipped.
+
 ## The report spec
 
 A report is data, not prose:
@@ -106,10 +115,11 @@ again.
 ## The stop rule
 
 The pipeline never writes a report about a run that did not happen. When the
-assignment shows no code as text, when there is no JDK, when the code does
-not compile, or when the program reports that its database server is
-unreachable, it stops and prints the reason. Code that exists only inside a
-screenshot has to be typed in first — the offline model cannot read it.
+assignment shows no complete Java class in its text or pictures, when there
+is no JDK, when the code does not compile, or when the program reports that
+its database server is unreachable, it stops and prints the reason. A picture
+needs OCR (`pip install rapidocr onnxruntime`) and must show the whole class
+clearly.
 
 ## Running it
 
@@ -131,5 +141,5 @@ curl -L -o jobs/sql-lab/lib/mssql-jdbc-12.4.2.jre11.jar \
 ```
 
 The job folder keeps `work/` (sources), `lib/` (driver jars), `classes/`,
-`evidence/` (console output, run logs, pictures from the assignment) and
-`report-spec.json`.
+`evidence/` (console output, run logs, pictures from the assignment, OCR
+text) and `report-spec.json`.
