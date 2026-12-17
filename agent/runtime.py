@@ -50,6 +50,7 @@ WRITE_ACTIONS: dict[tuple[str, str], str] = {
     ("filesystem", "work_on_copy"): "output_path",
     ("screenshot", "document"): "output_path",
     ("screenshot", "workbook"): "output_path",
+    ("report", "from_assignment"): "output_path",
 }
 
 # These write files that may live in either output/ or evidence/.
@@ -95,6 +96,7 @@ WRITE_SUFFIXES: dict[tuple[str, str], set[str]] = {
     },
     ("screenshot", "document"): {".png"},
     ("screenshot", "workbook"): {".png"},
+    ("report", "from_assignment"): {".docx"},
 }
 
 

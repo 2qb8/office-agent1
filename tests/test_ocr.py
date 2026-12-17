@@ -89,5 +89,85 @@ class RebuildTests(unittest.TestCase):
         self.assertIn("        2", lines)
 
 
+class IdeScreenshotTests(unittest.TestCase):
+    def test_only_ide_chrome_returns_no_code(self):
+        items = [
+            item(10, 20, "File Edit View", width=100),
+            item(10, 50, "Source Packages", width=90),
+            item(10, 80, "SocketClient.java X", width=130),
+            item(55, 80, "1", width=8),
+        ]
+
+        self.assertEqual(ocr.rebuild(items), "")
+
+    def test_ide_tree_and_line_numbers_are_dropped(self):
+        items = [
+            item(10, 20, "Source Packages", width=90),
+            item(20, 20, "socketclient", width=60),
+            item(55, 20, "1", width=8),
+            item(120, 20, "package demo;", width=120),
+            item(10, 60, "Libraries", width=70),
+            item(55, 60, "2", width=8),
+            item(120, 60, "public class Demo {", width=180),
+            item(120, 100, "}", width=12),
+        ]
+
+        code = ocr.rebuild(items)
+
+        self.assertIn("package demo;", code)
+        self.assertIn("public class Demo {", code)
+        self.assertNotIn("Source Packages", code)
+        self.assertNotIn("Libraries", code)
+
+    def test_parameter_hints_and_lost_class_brace_are_fixed(self):
+        items = [
+            item(120, 20, "public class Demo f"),
+            item(120, 60, "public static void main(String[] args) {"),
+            item(160, 100, "ServerSocket s = new ServerSocket(port: 5000);"),
+            item(120, 140, "}"),
+        ]
+
+        code = ocr.rebuild(items)
+
+        self.assertIn("public class Demo {", code)
+        self.assertIn("new ServerSocket(5000);", code)
+        self.assertNotIn("port:", code)
+
+    def test_real_picture_is_recognized(self):
+        import tempfile
+        from pathlib import Path
+
+        from PIL import Image, ImageDraw, ImageFont
+
+        try:
+            ocr._engine()
+        except ocr.OcrUnavailable as exc:
+            self.skipTest(str(exc))
+
+        lines = [
+            "public class Sum {",
+            "  public static void main(String[] args) {",
+            "    int total = 2 + 3;",
+            '    System.out.println("total=" + total);',
+            "  }",
+            "}",
+        ]
+        font = ImageFont.load_default(size=30)
+        image = Image.new("RGB", (1100, 80 * len(lines) + 60), "white")
+        draw = ImageDraw.Draw(image)
+
+        for number, line in enumerate(lines):
+            draw.text((30, 20 + number * 70), line, fill="black", font=font)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "code.png"
+            image.save(path)
+            text = ocr.recognize(path)
+
+        self.assertIn("class Sum", text)
+        self.assertIn("total = 2 + 3", text)
+        self.assertIn("System.out.println", text)
+
+
 if __name__ == "__main__":
     unittest.main()

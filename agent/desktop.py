@@ -11,6 +11,7 @@ from typing import Any
 
 from agent import ai_config, chatplan
 from agent.joblock import JobBusyError, JobLock
+from agent.models import JobState, StepStatus, ToolResult
 from agent.registry import build_registry
 from agent.runtime import AgentRuntime
 from agent.spec import SpecError, resolve_job_paths
@@ -158,6 +159,99 @@ def plan_from_reply(
     return runtime, "plan", plan
 
 
+def looks_like_methodic(instruction: Path) -> bool:
+    """True when the file is a lab methodic rather than a job brief."""
+
+    path = Path(instruction)
+    suffix = path.suffix.lower()
+
+    if suffix not in {".docx", ".pdf"}:
+        return False
+
+    if any(
+        word in path.name.lower()
+        for word in ("instruction", "инструкц", "brief", "task")
+    ):
+        return False
+
+    try:
+        from agent.instructions import read_document
+
+        text = read_document(path).lower()
+    except Exception:
+        return False
+
+    if "steps:" in text or "```yaml" in text:
+        return False
+
+    if not any(
+        marker in text
+        for marker in ("лабораторн", "лаб. работ", "методич")
+    ):
+        return False
+
+    return (
+        "public class" in text
+        or "шаг 1" in text
+        or "sql server" in text
+    )
+
+
+def run_assignment_instruction(
+    instruction: Path,
+) -> tuple[str, Any, list[str]]:
+    """Build a report from a lab methodic chosen by the user in the window.
+
+    Choosing the methodic and pressing Run is the confirmation to run its
+    code; the code tool still scrubs agent secrets from the child process.
+    """
+
+    from agent.report_pipeline import run as run_assignment
+
+    job = instruction_job_dir(instruction)
+    output = job / "output" / "report.docx"
+
+    try:
+        with JobLock(job):
+            result = run_assignment(
+                Path(instruction).expanduser().resolve(),
+                job,
+                output,
+                allow_untrusted=True,
+                use_ai=None,
+            )
+    except JobBusyError:
+        return "busy", None, []
+    except Exception as exc:
+        return "error", exc, []
+
+    if not result["checked"]:
+        return (
+            "error",
+            RuntimeError(
+                "Report check failed: "
+                + "; ".join(result.get("failures", [])[:4])
+            ),
+            [],
+        )
+
+    state = JobState(
+        job_id="assignment-report",
+        status=StepStatus.SUCCESS,
+        completed_steps=["report"],
+        results={
+            "report": ToolResult(
+                success=True,
+                message=f"Report built and checked: {result['path']}",
+                data=result,
+                evidence=[result["path"]],
+            )
+        },
+    )
+
+    return "done", state, [result["path"]]
+
+
 def run_instruction(
     instruction: Path,
 ) -> tuple[str, Any, list[str]]:
@@ -172,6 +266,9 @@ def run_instruction(
     A job spec in the instruction always wins; when there is none, the
     runtime plans with the configured model, if any.
     """
+
+    if looks_like_methodic(instruction):
+        return run_assignment_instruction(instruction)
 
     runtime, kind, payload = plan_instruction(instruction)
 

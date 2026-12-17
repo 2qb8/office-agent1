@@ -46,6 +46,24 @@ def main() -> int:
         default=None,
         help="Where to write the report DOCX.",
     )
+    parser.add_argument(
+        "--allow-code",
+        action="store_true",
+        help=(
+            "Confirm that the assignment's Java code may run on this "
+            "machine."
+        ),
+    )
+    parser.add_argument(
+        "--no-ai",
+        action="store_true",
+        help="Do not use the configured model for report prose.",
+    )
+    parser.add_argument("--db-host", default=None)
+    parser.add_argument("--db-port", default=None)
+    parser.add_argument("--db-user", default=None)
+    parser.add_argument("--db-password", default=None)
+    parser.add_argument("--db-name", default=None)
 
     arguments = parser.parse_args()
 
@@ -69,8 +87,23 @@ def main() -> int:
     print(f"assignment: {assignment.name}", flush=True)
     print(f"job:        {job}", flush=True)
 
+    db = {
+        "host": arguments.db_host,
+        "port": arguments.db_port,
+        "user": arguments.db_user,
+        "password": arguments.db_password,
+        "database": arguments.db_name,
+    }
+
     try:
-        result = run(assignment, job, output)
+        result = run(
+            assignment,
+            job,
+            output,
+            allow_untrusted=arguments.allow_code,
+            db=db,
+            use_ai=False if arguments.no_ai else None,
+        )
     except RuntimeError as error:
         print(f"stopped: {error}", file=sys.stderr)
         return 1

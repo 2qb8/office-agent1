@@ -142,6 +142,61 @@ def command_init(
     return 0
 
 
+def command_report(arguments: argparse.Namespace) -> int:
+    """Read a methodic PDF or DOCX and build a checked lab report."""
+
+    from agent.report_pipeline import run as run_assignment
+
+    assignment = Path(arguments.assignment).expanduser().resolve()
+
+    if not assignment.is_file():
+        print(f"FATAL ERROR: Assignment not found: {assignment}")
+        return 1
+
+    job = (
+        Path(arguments.job).expanduser().resolve()
+        if arguments.job
+        else Path.cwd() / "jobs" / assignment.stem[:40]
+    )
+    output = (
+        Path(arguments.out).expanduser().resolve()
+        if arguments.out
+        else job / "output" / "report.docx"
+    )
+    db = {
+        "host": arguments.db_host,
+        "port": arguments.db_port,
+        "user": arguments.db_user,
+        "password": arguments.db_password,
+        "database": arguments.db_name,
+    }
+
+    try:
+        result = run_assignment(
+            assignment,
+            job,
+            output,
+            allow_untrusted=arguments.allow_code,
+            db=db,
+            use_ai=False if arguments.no_ai else None,
+        )
+    except RuntimeError as error:
+        print(f"FATAL ERROR: {error}")
+        return 1
+
+    print(f"Report: {result['path']}")
+    print(
+        "Check:  "
+        + (
+            "matches the spec"
+            if result["checked"]
+            else "; ".join(result["failures"])
+        )
+    )
+
+    return 0 if result["checked"] else 1
+
+
 def command_tools() -> int:
     registry = build_registry()
 
@@ -406,6 +461,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Save the configuration without testing the connection",
     )
 
+    report_parser = subparsers.add_parser(
+        "report",
+        help="Build a checked lab report from a methodic PDF or DOCX",
+    )
+    report_parser.add_argument("assignment")
+    report_parser.add_argument("--job", default=None)
+    report_parser.add_argument("--out", default=None)
+    report_parser.add_argument(
+        "--allow-code",
+        action="store_true",
+        help=(
+            "Confirm that the assignment's Java code may run on this "
+            "machine."
+        ),
+    )
+    report_parser.add_argument(
+        "--no-ai",
+        action="store_true",
+        help="Do not use the configured model for report prose.",
+    )
+    report_parser.add_argument("--db-host", default=None)
+    report_parser.add_argument("--db-port", default=None)
+    report_parser.add_argument("--db-user", default=None)
+    report_parser.add_argument("--db-password", default=None)
+    report_parser.add_argument("--db-name", default=None)
+
     subparsers.add_parser(
         "tools",
         help="List tools and their actions",
@@ -446,7 +527,8 @@ def main(argv: list[str] | None = None) -> int:
     if (
         argv
         and not argv[0].startswith("-")
-        and argv[0] not in {"run", "init", "tools", "ai"}
+        and argv[0]
+        not in {"run", "init", "report", "tools", "ai"}
     ):
         argv.insert(0, "run")
 
@@ -468,6 +550,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if arguments.command == "ai":
         return command_ai(arguments)
+
+    if arguments.command == "report":
+        return command_report(arguments)
 
     if arguments.command == "tools":
         return command_tools()

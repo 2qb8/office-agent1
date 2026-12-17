@@ -55,6 +55,7 @@ class ReportTool(Tool):
         "build",
         "check",
         "append_section",
+        "from_assignment",
     )
 
     def run(
@@ -71,6 +72,9 @@ class ReportTool(Tool):
 
         if action == "append_section":
             return self._append_section(arguments)
+
+        if action == "from_assignment":
+            return self._from_assignment(arguments)
 
         return ToolResult(
             success=False,
@@ -258,8 +262,20 @@ class ReportTool(Tool):
             paragraph.text.strip()
             for paragraph in document.paragraphs
         ]
+        doc_lines = [
+            docbuild.clean_text(line).strip() for line in paragraphs
+        ]
         text = "\n".join(paragraphs)
         failures: list[str] = []
+
+        # 0. The title lines come before the first heading.
+        title = [str(line).strip() for line in spec.get("title", [])]
+
+        if title:
+            opening = [line for line in doc_lines if line][: len(title)]
+
+            if opening != [docbuild.clean_text(line).strip() for line in title]:
+                failures.append("title does not match the spec")
 
         # 1. Every section is there, in the order the spec gives.
         position = 0
@@ -278,7 +294,9 @@ class ReportTool(Tool):
 
             position = found + 1
 
-        # 2. Every listing matches the file it came from.
+        # 2. Every code and console line matches its source, in order.
+        cursor = 0
+
         for section in spec["sections"]:
             for block in section.get("blocks", []):
                 if block.get("type") not in {"code", "console"}:
@@ -296,28 +314,86 @@ class ReportTool(Tool):
                             failures.append(f"missing code file: {source}")
                             continue
 
-                        body = source.read_text(encoding="utf-8")
+                        body = source.read_text(
+                            encoding="utf-8",
+                            errors="replace",
+                        )
 
                     lines = str(body or "").splitlines()
 
-                lines = [str(line) for line in lines if str(line).strip()]
+                expected = [
+                    docbuild.clean_text(str(line)).strip()
+                    for line in lines
+                    if str(line).strip()
+                ]
 
-                if not lines:
+                if not expected:
                     failures.append("an empty code block")
                     continue
 
-                missing = [
-                    line for line in lines[:3] + lines[-3:]
-                    if docbuild.clean_text(line).strip() not in text
-                ]
+                for line in expected:
+                    try:
+                        found = doc_lines.index(line, cursor)
+                    except ValueError:
+                        failures.append(
+                            "listing does not match its source: "
+                            + line[:120]
+                        )
+                        break
 
-                if missing:
-                    failures.append(
-                        "listing does not match its source: "
-                        + " / ".join(missing[:2])
-                    )
+                    cursor = found + 1
 
-        # 3. Every picture exists.
+                command = block.get("command")
+
+                if command:
+                    clean_command = docbuild.clean_text(str(command)).strip()
+
+                    if clean_command not in text:
+                        failures.append(
+                            f"missing console command: {clean_command}"
+                        )
+
+                evidence_path = block.get("evidence_path")
+
+                if evidence_path:
+                    evidence_file = Path(str(evidence_path)).resolve()
+
+                    if not evidence_file.is_file():
+                        failures.append(
+                            f"missing evidence file: {evidence_file}"
+                        )
+                    else:
+                        recorded = [
+                            docbuild.clean_text(line).strip()
+                            for line in evidence_file.read_text(
+                                encoding="utf-8",
+                                errors="replace",
+                            ).splitlines()
+                            if line.strip()
+                        ]
+
+                        if recorded != expected:
+                            failures.append(
+                                "console block does not match its evidence "
+                                f"file: {evidence_file.name}"
+                            )
+
+                if block.get("source") == "ocr":
+                    page = block.get("source_page")
+
+                    ocr_note = "распознан по снимку экрана" in text
+
+                    if page is not None:
+                        ocr_note = (
+                            ocr_note and f"страница {page}" in text
+                        )
+
+                    if not ocr_note:
+                        failures.append(
+                            "missing OCR note for an image listing"
+                        )
+
+        # 3. Every picture exists and its caption is in the document.
         for section in spec["sections"]:
             for block in section.get("blocks", []):
                 if block.get("type") != "image":
@@ -327,6 +403,18 @@ class ReportTool(Tool):
 
                 if not raw_image or not Path(str(raw_image)).is_file():
                     failures.append(f"missing image: {raw_image}")
+
+                caption = block.get("caption")
+
+                if caption:
+                    clean_caption = docbuild.clean_text(str(caption)).strip()
+
+                    if not any(
+                        clean_caption in line for line in paragraphs
+                    ):
+                        failures.append(
+                            f"missing image caption: {clean_caption}"
+                        )
 
         # 4. Captions are numbered in order, without gaps.
         for kind, (label, _) in docbuild.CAPTION_LABELS.items():
@@ -372,6 +460,96 @@ class ReportTool(Tool):
             },
             evidence=[str(path)],
             error=None if not failures else "; ".join(failures[:4]),
+        )
+
+
+    # ------------------------------------------------------------------
+    # Assignment report
+    # ------------------------------------------------------------------
+
+    def _from_assignment(self, arguments: dict[str, Any]) -> ToolResult:
+        """Read a methodic PDF/DOCX, run its code and build the report."""
+
+        raw_assignment = arguments.get("assignment") or arguments.get(
+            "assignment_path"
+        )
+        raw_output = (
+            arguments.get("output_path")
+            or arguments.get("output")
+            or arguments.get("out")
+        )
+        raw_job = arguments.get("job") or arguments.get("job_path")
+
+        if not raw_assignment:
+            return ToolResult(
+                success=False,
+                error="report.from_assignment requires 'assignment'.",
+            )
+
+        assignment = Path(str(raw_assignment)).resolve()
+
+        if not assignment.is_file():
+            return ToolResult(
+                success=False,
+                error=f"Assignment not found: {assignment}",
+            )
+
+        job = (
+            Path(str(raw_job)).resolve()
+            if raw_job
+            else assignment.parent / "jobs" / assignment.stem[:40]
+        )
+        output = (
+            Path(str(raw_output)).resolve()
+            if raw_output
+            else job / "output" / "report.docx"
+        )
+
+        from agent.report_pipeline import run as run_assignment
+
+        database = arguments.get("db") if isinstance(
+            arguments.get("db"), dict
+        ) else None
+
+        try:
+            result = run_assignment(
+                assignment,
+                job,
+                output,
+                allow_untrusted=arguments.get("allow_untrusted") is True,
+                db=database,
+                use_ai=(
+                    arguments.get("use_ai")
+                    if isinstance(arguments.get("use_ai"), bool)
+                    else None
+                ),
+            )
+        except RuntimeError as exc:
+            return ToolResult(
+                success=False,
+                error=f"The report stopped: {exc}",
+            )
+
+        if not result["checked"]:
+            return ToolResult(
+                success=False,
+                error=(
+                    "The report was built but did not pass the check: "
+                    + "; ".join(result.get("failures", [])[:4])
+                ),
+                data=result,
+                evidence=[result["path"]],
+            )
+
+        return ToolResult(
+            success=True,
+            message=(
+                f"Built and checked {Path(result['path']).name}: "
+                f"{result['assignment']['tasks']} task(s), "
+                f"{len(result['evidence']['files'])} class(es)"
+            ),
+            data=result,
+            evidence=[result["path"]],
         )
 
     # ------------------------------------------------------------------

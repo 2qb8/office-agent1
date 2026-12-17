@@ -222,6 +222,7 @@ TOOLS AND ACTIONS
 - report.build(output_path, spec | spec_path) — a formatted report
 - report.check(path, spec | spec_path) — compare the report with the spec
 - report.append_section(spec_path, section) — add one section to a spec
+- report.from_assignment(assignment, job, output_path[, allow_untrusted, db]) — read a methodic PDF/DOCX, run its Java code and build a checked report
 
 METADATA
 - DOCX and XLSX metadata fields: author, last_modified_by, title, subject,
@@ -250,6 +251,11 @@ REPORTS
 - Evidence first: code.run returns the real stdout and exit code, and a
   console block shows that text. Never write an output the program did not
   print.
+- For a methodic PDF or DOCX with lab code, call report.from_assignment
+  instead of copying the pipeline by hand. It reads the tasks and listings,
+  compiles and runs the Java files, and checks the report. Running code from
+  an untrusted methodic needs the user's confirmation: set allow_untrusted
+  only after the user agrees, or ask them to pass --allow-code.
 
 WORD ELEMENTS
 {"type": "heading", "text": "...", "level": 1}

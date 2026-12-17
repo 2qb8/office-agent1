@@ -36,6 +36,18 @@ CODE_HEAD = re.compile(
     r"^(?:package|import|public|private|protected|class|interface|enum|record|@)\b"
 )
 REOPEN_WORD = re.compile(r"^\{\s+(?:else|catch|finally|while)\b")
+CLASS_DECL = re.compile(r"\b(?:class|interface|enum|record)\s+[A-Za-z_]\w*")
+PARAM_HINT = re.compile(
+    r"(?<=[,(])\s*(?:out|in|src|bytes|port|host|len|offset|encoding|"
+    r"charset|file|path|timeout|addr|backlog)\s*:\s*"
+)
+IDE_CHROME = re.compile(
+    r"^(?:File\s+Edit\s+View\b|.*\bApache NetBeans IDE\b|"
+    r"<default config>|Projects\s+[×x]|Source\s+Packages\b|Source History\b|"
+    r"Output\s+[×x]|History\s*\d*$)"
+    r"|\.java\s*[X×]\s*$",
+    re.IGNORECASE,
+)
 
 _ENGINE: Any = None
 
@@ -161,20 +173,28 @@ def rebuild(
 
     # A digit-only box left of the code column is an IDE line number. A
     # number to the right of it can be real code, so the position matters.
+    # In an IDE screenshot the project tree and the line-number gutter
+    # sit left of the code column. Find the column from the first lines
+    # that can only be code, then drop every box left of it.
     anchors = [
         item["x0"]
         for item in parsed
         if CODE_HEAD.match(item["text"])
     ]
     anchor_x = min(anchors) if anchors else None
-    parsed = [
-        item
-        for item in parsed
-        if not (
-            item["text"].isdigit()
-            and (anchor_x is None or item["x0"] < anchor_x)
-        )
-    ]
+
+    if anchor_x is not None:
+        parsed = [
+            item
+            for item in parsed
+            if item["x1"] > anchor_x - 2.0
+        ]
+    else:
+        parsed = [
+            item
+            for item in parsed
+            if not item["text"].isdigit()
+        ]
 
     if not parsed:
         return ""
@@ -219,7 +239,7 @@ def rebuild(
         parts = row["items"]
         text = _join_line(parts, char_width)
 
-        if not text:
+        if not text or IDE_CHROME.search(text):
             continue
 
         lines.append(
@@ -232,9 +252,36 @@ def rebuild(
 
     previous = ""
 
-    for line in lines:
+    for index, line in enumerate(lines):
         line["text"] = _normalize_braces(line["text"], previous)
+
+        cleaned = PARAM_HINT.sub("", line["text"])
+
+        # NetBeans draws parameter hints inside the call text:
+        # (port: SERVER_PORT) becomes (SERVER_PORT). Java has no named
+        # arguments, so these names before a colon are not source code.
+        following = (
+            lines[index + 1]["text"].strip()
+            if index + 1 < len(lines)
+            else ""
+        )
+
+        # A class header with no brace is either read as "... f" at the
+        # end or lost its brace; put the opening brace back unless the
+        # line already has one or the next line is the Allman brace.
+        if (
+            CLASS_DECL.search(cleaned)
+            and "{" not in cleaned
+            and not cleaned.rstrip().endswith(";")
+            and not following.startswith("{")
+        ):
+            cleaned = re.sub(r"\s+[fF£]$", "", cleaned).rstrip() + " {"
+
+        line["text"] = cleaned
         previous = line["text"]
+
+    if not lines:
+        return ""
 
     anchors = [
         line["x0"]

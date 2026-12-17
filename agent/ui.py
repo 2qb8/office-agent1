@@ -32,7 +32,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "subtitle": "An instruction document in, finished files out.",
         "document_section": "Document",
         "instruction": "Instruction file",
-        "instruction_hint": "A .docx, .txt or .md document describing the job.",
+        "instruction_hint": (
+            "A .docx, .pdf, .txt or .md brief, or a lab methodic."
+        ),
         "output": "Output folder",
         "language": "Language",
         "browse": "Choose…",
@@ -44,7 +46,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "no_instruction": "Choose an instruction file first.",
         "missing_instruction": "That file does not exist.",
         "unsupported_instruction": (
-            "Choose a .docx, .txt or .md instruction file."
+            "Choose a .docx, .pdf, .txt or .md instruction file."
         ),
         "no_spec": (
             "This brief has no 'steps' block, and no AI provider is "
@@ -77,6 +79,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "ai_needs_endpoint": "Set an endpoint and a model first.",
         "planning_ai": "Planning with {provider} ({model})…",
         "spec_found": "Instruction contains a job spec; running it directly.",
+        "running_methodic": (
+            "Running the lab methodic: reading code and building the report…"
+        ),
         "settings_saved": "Settings are saved automatically.",
         "stop": "Stop",
         "stopping": "Stopping after this step…",
@@ -121,7 +126,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "subtitle": "Документ с инструкцией на входе — готовые файлы на выходе.",
         "document_section": "Документ",
         "instruction": "Файл инструкции",
-        "instruction_hint": "Документ .docx, .txt или .md с описанием задачи.",
+        "instruction_hint": (
+            "Документ .docx, .pdf, .txt или .md с заданием или методичка."
+        ),
         "output": "Папка результатов",
         "language": "Язык",
         "browse": "Выбрать…",
@@ -132,7 +139,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "ready": "Выберите файл инструкции и нажмите «Запустить».",
         "no_instruction": "Сначала выберите файл инструкции.",
         "missing_instruction": "Файл не найден.",
-        "unsupported_instruction": "Выберите файл инструкции .docx, .txt или .md.",
+        "unsupported_instruction": (
+            "Выберите файл инструкции .docx, .pdf, .txt или .md."
+        ),
         "no_spec": (
             "В брифе нет блока «steps», а ИИ не настроен. Нажмите «План в "
             "чатботе», чтобы спланировать в веб-чате, или заполните раздел "
@@ -165,6 +174,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "ai_needs_endpoint": "Сначала укажите адрес API и модель.",
         "planning_ai": "Планирование с {provider} ({model})…",
         "spec_found": "В инструкции есть задание — выполняем его напрямую.",
+        "running_methodic": (
+            "Выполняется методичка: чтение кода и сборка отчёта…"
+        ),
         "settings_saved": "Настройки сохраняются автоматически.",
         "stop": "Остановить",
         "stopping": "Останавливаемся после текущего шага…",

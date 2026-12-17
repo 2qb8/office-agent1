@@ -8,22 +8,36 @@
 # a single windowed file with Python, Tkinter, the agent packages, the
 # docx/xlsx dependencies and the window icon bundled.
 
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 
+# python-docx builds its template path as docx/parts/../templates/..., so
+# the docx/parts directory must exist in the frozen bundle too.
 datas = (
-    collect_data_files("docx")
+    collect_data_files("docx", include_py_files=True)
     + collect_data_files("openpyxl")
     + [("assets", "assets")]
     # The example a new user can run without finding a file first.
     + [("examples/sales-pack", "examples/sales-pack")]
 )
+binaries = []
+hiddenimports = []
+
+for package in ("rapidocr", "onnxruntime"):
+    try:
+        package_datas, package_binaries, package_hidden = collect_all(package)
+    except Exception:
+        continue
+    datas += package_datas
+    binaries += package_binaries
+    hiddenimports += package_hidden
 
 a = Analysis(
     ["gui.py"],
     pathex=[],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

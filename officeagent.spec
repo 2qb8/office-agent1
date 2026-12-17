@@ -7,17 +7,35 @@
 # Produces dist/office-agent (dist\office-agent.exe on Windows): a single
 # file bundling Python, the agent packages and the docx/xlsx dependencies.
 
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 
-# python-docx needs its default template; openpyxl ships a little data too.
-datas = collect_data_files("docx") + collect_data_files("openpyxl")
+# python-docx needs its templates. Its code builds the path as
+# docx/parts/../templates/..., so the docx/parts directory must exist in
+# the frozen bundle too, even though its modules live in the archive.
+# openpyxl ships a little data as well.
+datas = (
+    collect_data_files("docx", include_py_files=True)
+    + collect_data_files("openpyxl")
+)
+binaries = []
+hiddenimports = []
+
+for package in ("rapidocr", "onnxruntime"):
+    try:
+        package_datas, package_binaries, package_hidden = collect_all(package)
+    except Exception:
+        continue
+    datas += package_datas
+    binaries += package_binaries
+    hiddenimports += package_hidden
 
 a = Analysis(
     ["run.py"],
     pathex=[],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

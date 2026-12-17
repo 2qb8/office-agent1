@@ -17,6 +17,7 @@ from tkinter import filedialog, font as tkfont, ttk
 from agent import __version__, ai_config
 from agent.desktop import (
     execute_plan,
+    looks_like_methodic,
     plan_from_reply,
     plan_instruction,
     plan_request,
@@ -821,7 +822,7 @@ class OfficeAgentWindow:
             "filetypes": [
                 (
                     text(self.language, "instruction_filter"),
-                    "*.docx *.txt *.md",
+                    "*.docx *.pdf *.txt *.md",
                 ),
                 (text(self.language, "all_files"), "*.*"),
             ],
@@ -1032,17 +1033,26 @@ class OfficeAgentWindow:
         self._set_running(True)
 
         configured = ai_config.configured()
+        is_methodic = looks_like_methodic(instruction)
 
         self._append(f"Instruction: {instruction.name}", "head")
-        self._append(
-            text(
-                self.language,
-                "planning_ai" if configured else "spec_found",
-                provider=_label_for(self._ai_values()["provider"]),
-                model=self.model_var.get(),
-            ),
-            "muted",
-        )
+
+        if is_methodic:
+            self._append(
+                text(self.language, "running_methodic"),
+                "muted",
+            )
+        else:
+            self._append(
+                text(
+                    self.language,
+                    "planning_ai" if configured else "spec_found",
+                    provider=_label_for(self._ai_values()["provider"]),
+                    model=self.model_var.get(),
+                ),
+                "muted",
+            )
+
         self._append("", None)
 
         self.cancel = threading.Event()
@@ -1052,7 +1062,11 @@ class OfficeAgentWindow:
         except Exception:
             pass
 
-        target = _post_plan if self.review_var.get() else _post_run
+        target = (
+            _post_run
+            if is_methodic or not self.review_var.get()
+            else _post_plan
+        )
 
         self._start_worker(target, self.messages, instruction)
 

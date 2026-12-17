@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from docx import Document
 from openpyxl import Workbook, load_workbook
@@ -989,6 +990,42 @@ class ReportActionTests(ActionTestBase):
         self.assertTrue(
             any("listing" in failure for failure in result.data["failures"])
         )
+
+    def test_report_from_assignment(self):
+        assignment = self.root / "methodic.pdf"
+        assignment.write_bytes(b"%PDF-1.4")
+        job = self.root / "job"
+        output = job / "output" / "report.docx"
+        fake = {
+            "path": str(output),
+            "checked": True,
+            "failures": [],
+            "assignment": {
+                "title": ["Лабораторная работа"],
+                "tasks": 1,
+                "listings": ["Hello"],
+                "images": 0,
+            },
+            "evidence": {
+                "files": ["Hello"],
+                "compile_exit": 0,
+                "console": [],
+            },
+        }
+
+        with patch("agent.report_pipeline.run", return_value=fake) as mocked:
+            result = self.run_tool(
+                "report",
+                "from_assignment",
+                assignment=str(assignment),
+                job=str(job),
+                output_path=str(output),
+                allow_untrusted=True,
+                use_ai=False,
+            )
+
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(mocked.call_args.kwargs["allow_untrusted"], True)
 
     def test_report_append_section(self):
         spec_path = self.root / "spec.json"
