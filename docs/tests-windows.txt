@@ -1,10 +1,10 @@
 Office Agent test summary — Windows
-Run:     https://github.com/2qb8/office-agent1/actions/runs/49742126411
-Commit:  4c502f5 (2026-12-16T07:16Z)
+Run:     https://github.com/2qb8/office-agent1/actions/runs/49746429984
+Commit:  b864f35 (2026-12-16T07:44Z)
 Python:  3.12.10, Windows 2025Server
 
-Suite:   320 tests in 20.4s
-Pass:    319
+Suite:   327 tests in 19.3s
+Pass:    326
 Skip:    0
 Fail:    1
 Error:   0
