@@ -1,43 +1,38 @@
 Only present while the last Windows run failed; CI removes it
 once the tests pass again. No sign-in needed to read it.
 
-Run:    https://github.com/2qb8/office-agent1/actions/runs/49746429984
-Commit: b864f357e5ba0cc3a48b9f211cc7b49e3c0a369c
+Run:    https://github.com/2qb8/office-agent1/actions/runs/52119075953
+Commit: 6733dc73dee7477428a2bf1e1746555b46c7e7d8
 
 Failing tests:
-FAIL: test_code_run (tests.test_actions.CodeActionTests.test_code_run)
+FAIL: test_server_client_pair_uses_jars_and_package_names (tests.test_assignment_features.JavaWorkflowTests.test_server_client_pair_uses_jars_and_package_names)
 
 Suite result:
-Ran 327 tests in 19.312s
+Ran 421 tests in 31.540s
 FAILED (failures=1)
 
 Tracebacks:
-FAIL: test_code_run (tests.test_actions.CodeActionTests.test_code_run)
+FAIL: test_server_client_pair_uses_jars_and_package_names (tests.test_assignment_features.JavaWorkflowTests.test_server_client_pair_uses_jars_and_package_names)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "D:\a\office-agent1\office-agent1\tests\test_actions.py", line 869, in test_code_run
-    self.assertIn("\u043f\u0440\u0438\u0432\u0435\u0442", result.data["stdout"])
-AssertionError: '\u043f\u0440\u0438\u0432\u0435\u0442' not found in 'привет\n'
+  File "D:\a\office-agent1\office-agent1\tests\test_assignment_features.py", line 1132, in test_server_client_pair_uses_jars_and_package_names
+    self.assertEqual(
+AssertionError: 'java -cp classes;lib\\driver.jar chat.ChatClient' != 'java -cp classes;lib/driver.jar chat.ChatClient'
+- java -cp classes;lib\driver.jar chat.ChatClient
+?                     ^
++ java -cp classes;lib/driver.jar chat.ChatClient
+?                     ^
+
 
 ----------------------------------------------------------------------
-Ran 327 tests in 19.312s
+Ran 421 tests in 31.540s
 
 FAILED (failures=1)
 
-2026-12-16T07:45:09+00:00  EXECUTOR      Starting execution
-2026-12-16T07:45:09+00:00  EXECUTOR      write started: text.write
-2026-12-16T07:45:09+00:00  TEXT          Action: write
-2026-12-16T07:45:09+00:00  TEXT          write succeeded: Wrote quick.txt
-2026-12-16T07:45:09+00:00  ORCHESTRATOR  Job completed: 20261216_074509_spec-job
-2026-12-16T07:45:09+00:00  EXECUTOR      Execution finished: success
-2026-12-16T07:45:09+00:00  OUTPUT        C:\Users\runneradmin\AppData\Local\Temp\tmpcqjnyyzu\spec-job\output\quick.txt
+2026-12-27T13:58:55+00:00  EXECUTOR      Starting execution
+2026-12-27T13:58:55+00:00  EXECUTOR      write started: text.write
 
 Last lines of output:
-test_unknown_language_is_ignored (tests.test_ui.SettingsTests.test_unknown_language_is_ignored) ... ok
-test_a_csv_for_the_excel_writer_is_rejected (tests.test_validation.ValidationTests.test_a_csv_for_the_excel_writer_is_rejected) ... ok
-test_a_literal_column_that_is_not_in_literal_headers_is_rejected (tests.test_validation.ValidationTests.test_a_literal_column_that_is_not_in_literal_headers_is_rejected) ... ok
-test_a_markdown_path_for_the_word_tool_is_rejected (tests.test_validation.ValidationTests.test_a_markdown_path_for_the_word_tool_is_rejected) ... ok
-test_a_sort_on_a_column_the_aggregate_did_not_make_is_rejected (tests.test_validation.ValidationTests.test_a_sort_on_a_column_the_aggregate_did_not_make_is_rejected) ... ok
 test_evidence_must_stay_in_evidence_dir (tests.test_validation.ValidationTests.test_evidence_must_stay_in_evidence_dir) ... ok
 test_forward_reference_rejected (tests.test_validation.ValidationTests.test_forward_reference_rejected) ... ok
 test_inputs_cannot_be_modified (tests.test_validation.ValidationTests.test_inputs_cannot_be_modified) ... ok
@@ -55,101 +50,106 @@ test_reads_table_by_index (tests.test_word_table.WordReadTableTests.test_reads_t
 test_table_index_out_of_range (tests.test_word_table.WordReadTableTests.test_table_index_out_of_range) ... ok
 
 ======================================================================
-FAIL: test_code_run (tests.test_actions.CodeActionTests.test_code_run)
+FAIL: test_server_client_pair_uses_jars_and_package_names (tests.test_assignment_features.JavaWorkflowTests.test_server_client_pair_uses_jars_and_package_names)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "D:\a\office-agent1\office-agent1\tests\test_actions.py", line 869, in test_code_run
-    self.assertIn("\u043f\u0440\u0438\u0432\u0435\u0442", result.data["stdout"])
-AssertionError: '\u043f\u0440\u0438\u0432\u0435\u0442' not found in 'привет\n'
+  File "D:\a\office-agent1\office-agent1\tests\test_assignment_features.py", line 1132, in test_server_client_pair_uses_jars_and_package_names
+    self.assertEqual(
+AssertionError: 'java -cp classes;lib\\driver.jar chat.ChatClient' != 'java -cp classes;lib/driver.jar chat.ChatClient'
+- java -cp classes;lib\driver.jar chat.ChatClient
+?                     ^
++ java -cp classes;lib/driver.jar chat.ChatClient
+?                     ^
+
 
 ----------------------------------------------------------------------
-Ran 327 tests in 19.312s
+Ran 421 tests in 31.540s
 
 FAILED (failures=1)
 
-2026-12-16T07:45:09+00:00  EXECUTOR      Starting execution
-2026-12-16T07:45:09+00:00  EXECUTOR      write started: text.write
-2026-12-16T07:45:09+00:00  TEXT          Action: write
-2026-12-16T07:45:09+00:00  TEXT          write succeeded: Wrote quick.txt
-2026-12-16T07:45:09+00:00  ORCHESTRATOR  Job completed: 20261216_074509_spec-job
-2026-12-16T07:45:09+00:00  EXECUTOR      Execution finished: success
-2026-12-16T07:45:09+00:00  OUTPUT        C:\Users\runneradmin\AppData\Local\Temp\tmpcqjnyyzu\spec-job\output\quick.txt
-2026-12-16T07:45:09+00:00  REPORT        Wrote report.json
-2026-12-16T07:45:09+00:00  ORCHESTRATOR  Job finished: success
-2026-12-16T07:45:09+00:00  ORCHESTRATOR  Job started: 20261216_074509_ai-job
-2026-12-16T07:45:09+00:00  INSTRUCTION   Reading instruction.docx
-2026-12-16T07:45:09+00:00  INSTRUCTION   Loaded 6 words, 41 characters
-2026-12-16T07:45:09+00:00  FILES         Profiling the work packet
-2026-12-16T07:45:09+00:00  FILES         Profiled 0 packet files (0 characters)
-2026-12-16T07:45:09+00:00  PLANNER       No saved plan
-2026-12-16T07:45:09+00:00  SPEC          Looking for a job spec in the brief
-2026-12-16T07:45:09+00:00  PLANNER       The brief is prose; planning from it with openai/gpt-4o-mini
-2026-12-16T07:45:09+00:00  PLANNER       Creating plan with LLM
-2026-12-16T07:45:09+00:00  PLANNER       Saved the plan to plan.json
-2026-12-16T07:45:09+00:00  PLANNER       Plan 'write a note' has 1 steps
-2026-12-16T07:45:09+00:00  PLANNER       Step write: text.write
-2026-12-16T07:45:09+00:00  VALIDATOR     Validating generated plan
-2026-12-16T07:45:09+00:00  VALIDATOR     Plan validation passed
-2026-12-16T07:45:09+00:00  EXECUTOR      Starting execution
-2026-12-16T07:45:09+00:00  EXECUTOR      write started: write the note
-2026-12-16T07:45:09+00:00  TEXT          Action: write
-2026-12-16T07:45:09+00:00  TEXT          write succeeded: Wrote ai-note.txt
-2026-12-16T07:45:09+00:00  ORCHESTRATOR  Job completed: 20261216_074509_ai-job
-2026-12-16T07:45:09+00:00  EXECUTOR      Execution finished: success
-2026-12-16T07:45:09+00:00  OUTPUT        C:\Users\runneradmin\AppData\Local\Temp\tmpsrz0pvsa\ai-job\output\ai-note.txt
-2026-12-16T07:45:09+00:00  REPORT        Wrote report.json
-2026-12-16T07:45:09+00:00  ORCHESTRATOR  Job finished: success
-2026-12-16T07:45:10+00:00  ORCHESTRATOR  Job started: 20261216_074510_job
-2026-12-16T07:45:10+00:00  INSTRUCTION   Reading instruction.docx
-2026-12-16T07:45:10+00:00  INSTRUCTION   Loaded 37 words, 348 characters
-2026-12-16T07:45:10+00:00  FILES         Profiling the work packet
-2026-12-16T07:45:10+00:00  FILES         Profiled 0 packet files (0 characters)
-2026-12-16T07:45:10+00:00  PLANNER       No saved plan
-2026-12-16T07:45:10+00:00  SPEC          Looking for a job spec in the brief
-2026-12-16T07:45:10+00:00  PLANNER       Saved the plan to plan.json
-2026-12-16T07:45:10+00:00  PLANNER       Plan 'Automation job' has 3 steps
-2026-12-16T07:45:10+00:00  PLANNER       Step first: text.write
-2026-12-16T07:45:10+00:00  PLANNER       Step second: text.write
-2026-12-16T07:45:10+00:00  PLANNER       Step third: text.write
-2026-12-16T07:45:10+00:00  VALIDATOR     Validating generated plan
-2026-12-16T07:45:10+00:00  VALIDATOR     Plan validation passed
-2026-12-16T07:45:10+00:00  ORCHESTRATOR  Job started: 20261216_074510_job
-2026-12-16T07:45:10+00:00  INSTRUCTION   Reading instruction.docx
-2026-12-16T07:45:10+00:00  INSTRUCTION   Loaded 13 words, 122 characters
-2026-12-16T07:45:10+00:00  FILES         Profiling the work packet
-2026-12-16T07:45:10+00:00  FILES         Profiled 0 packet files (0 characters)
-2026-12-16T07:45:10+00:00  PLANNER       No saved plan
-2026-12-16T07:45:10+00:00  SPEC          Looking for a job spec in the brief
-2026-12-16T07:45:10+00:00  PLANNER       Saved the plan to plan.json
-2026-12-16T07:45:10+00:00  PLANNER       Plan 'Automation job' has 1 steps
-2026-12-16T07:45:10+00:00  PLANNER       Step write: text.write
-2026-12-16T07:45:10+00:00  VALIDATOR     Validating generated plan
-2026-12-16T07:45:10+00:00  VALIDATOR     Plan validation passed
-2026-12-16T07:45:10+00:00  EXECUTOR      Starting execution
-2026-12-16T07:45:10+00:00  EXECUTOR      write started: text.write
-2026-12-16T07:45:10+00:00  TEXT          Action: write
-2026-12-16T07:45:10+00:00  TEXT          write succeeded: Wrote quick.txt
-2026-12-16T07:45:10+00:00  ORCHESTRATOR  Job completed: 20261216_074510_job
-2026-12-16T07:45:10+00:00  EXECUTOR      Execution finished: success
-2026-12-16T07:45:10+00:00  OUTPUT        C:\Users\runneradmin\AppData\Local\Temp\tmp9fdd39d6\job\output\quick.txt
-2026-12-16T07:45:10+00:00  REPORT        Wrote report.json
-2026-12-16T07:45:10+00:00  ORCHESTRATOR  Job finished: success
+2026-12-27T13:58:55+00:00  EXECUTOR      Starting execution
+2026-12-27T13:58:55+00:00  EXECUTOR      write started: text.write
+2026-12-27T13:58:55+00:00  TEXT          Action: write
+2026-12-27T13:58:55+00:00  TEXT          write succeeded: Wrote quick.txt
+2026-12-27T13:58:55+00:00  ORCHESTRATOR  Job completed: 20261227_135855_spec-job
+2026-12-27T13:58:55+00:00  EXECUTOR      Execution finished: success
+2026-12-27T13:58:55+00:00  OUTPUT        C:\Users\runneradmin\AppData\Local\Temp\tmpo6pps4ad\spec-job\output\quick.txt
+2026-12-27T13:58:55+00:00  REPORT        Wrote report.json
+2026-12-27T13:58:55+00:00  ORCHESTRATOR  Job finished: success
+2026-12-27T13:58:55+00:00  ORCHESTRATOR  Job started: 20261227_135855_ai-job
+2026-12-27T13:58:55+00:00  INSTRUCTION   Reading instruction.docx
+2026-12-27T13:58:55+00:00  INSTRUCTION   Loaded 6 words, 41 characters
+2026-12-27T13:58:55+00:00  FILES         Profiling the work packet
+2026-12-27T13:58:55+00:00  FILES         Profiled 0 packet files (0 characters)
+2026-12-27T13:58:55+00:00  PLANNER       No saved plan
+2026-12-27T13:58:55+00:00  SPEC          Looking for a job spec in the brief
+2026-12-27T13:58:55+00:00  PLANNER       The brief is prose; planning from it with openai/gpt-4o-mini
+2026-12-27T13:58:55+00:00  PLANNER       Creating plan with LLM
+2026-12-27T13:58:55+00:00  PLANNER       Saved the plan to plan.json
+2026-12-27T13:58:55+00:00  PLANNER       Plan 'write a note' has 1 steps
+2026-12-27T13:58:55+00:00  PLANNER       Step write: text.write
+2026-12-27T13:58:55+00:00  VALIDATOR     Validating generated plan
+2026-12-27T13:58:55+00:00  VALIDATOR     Plan validation passed
+2026-12-27T13:58:55+00:00  EXECUTOR      Starting execution
+2026-12-27T13:58:55+00:00  EXECUTOR      write started: write the note
+2026-12-27T13:58:55+00:00  TEXT          Action: write
+2026-12-27T13:58:55+00:00  TEXT          write succeeded: Wrote ai-note.txt
+2026-12-27T13:58:55+00:00  ORCHESTRATOR  Job completed: 20261227_135855_ai-job
+2026-12-27T13:58:55+00:00  EXECUTOR      Execution finished: success
+2026-12-27T13:58:55+00:00  OUTPUT        C:\Users\runneradmin\AppData\Local\Temp\tmpcen382ya\ai-job\output\ai-note.txt
+2026-12-27T13:58:55+00:00  REPORT        Wrote report.json
+2026-12-27T13:58:55+00:00  ORCHESTRATOR  Job finished: success
+2026-12-27T13:58:56+00:00  ORCHESTRATOR  Job started: 20261227_135856_job
+2026-12-27T13:58:56+00:00  INSTRUCTION   Reading instruction.docx
+2026-12-27T13:58:56+00:00  INSTRUCTION   Loaded 37 words, 348 characters
+2026-12-27T13:58:56+00:00  FILES         Profiling the work packet
+2026-12-27T13:58:56+00:00  FILES         Profiled 0 packet files (0 characters)
+2026-12-27T13:58:56+00:00  PLANNER       No saved plan
+2026-12-27T13:58:56+00:00  SPEC          Looking for a job spec in the brief
+2026-12-27T13:58:56+00:00  PLANNER       Saved the plan to plan.json
+2026-12-27T13:58:56+00:00  PLANNER       Plan 'Automation job' has 3 steps
+2026-12-27T13:58:56+00:00  PLANNER       Step first: text.write
+2026-12-27T13:58:56+00:00  PLANNER       Step second: text.write
+2026-12-27T13:58:56+00:00  PLANNER       Step third: text.write
+2026-12-27T13:58:56+00:00  VALIDATOR     Validating generated plan
+2026-12-27T13:58:56+00:00  VALIDATOR     Plan validation passed
+2026-12-27T13:58:56+00:00  ORCHESTRATOR  Job started: 20261227_135856_job
+2026-12-27T13:58:56+00:00  INSTRUCTION   Reading instruction.docx
+2026-12-27T13:58:56+00:00  INSTRUCTION   Loaded 13 words, 122 characters
+2026-12-27T13:58:56+00:00  FILES         Profiling the work packet
+2026-12-27T13:58:56+00:00  FILES         Profiled 0 packet files (0 characters)
+2026-12-27T13:58:56+00:00  PLANNER       No saved plan
+2026-12-27T13:58:56+00:00  SPEC          Looking for a job spec in the brief
+2026-12-27T13:58:56+00:00  PLANNER       Saved the plan to plan.json
+2026-12-27T13:58:56+00:00  PLANNER       Plan 'Automation job' has 1 steps
+2026-12-27T13:58:56+00:00  PLANNER       Step write: text.write
+2026-12-27T13:58:56+00:00  VALIDATOR     Validating generated plan
+2026-12-27T13:58:56+00:00  VALIDATOR     Plan validation passed
+2026-12-27T13:58:56+00:00  EXECUTOR      Starting execution
+2026-12-27T13:58:56+00:00  EXECUTOR      write started: text.write
+2026-12-27T13:58:56+00:00  TEXT          Action: write
+2026-12-27T13:58:56+00:00  TEXT          write succeeded: Wrote quick.txt
+2026-12-27T13:58:56+00:00  ORCHESTRATOR  Job completed: 20261227_135856_job
+2026-12-27T13:58:56+00:00  EXECUTOR      Execution finished: success
+2026-12-27T13:58:56+00:00  OUTPUT        C:\Users\runneradmin\AppData\Local\Temp\tmpjemniozi\job\output\quick.txt
+2026-12-27T13:58:56+00:00  REPORT        Wrote report.json
+2026-12-27T13:58:56+00:00  ORCHESTRATOR  Job finished: success
 
 Wrote D:\a\office-agent1\office-agent1\docs\tests-windows.txt
 Office Agent test summary � Windows
-Run:     https://github.com/2qb8/office-agent1/actions/runs/49746429984
-Commit:  b864f35 (2026-12-16T07:44Z)
+Run:     https://github.com/2qb8/office-agent1/actions/runs/52119075953
+Commit:  6733dc7 (2026-12-27T13:58Z)
 Python:  3.12.10, Windows 2025Server
 
-Suite:   327 tests in 19.3s
-Pass:    326
+Suite:   421 tests in 31.5s
+Pass:    420
 Skip:    0
 Fail:    1
 Error:   0
 
-Window tests (Tk): 17 of 17 ran, 0 skipped
+Window tests (Tk): 22 of 22 ran, 0 skipped
 Skipped: none
-Failed:  test_code_run
+Failed:  test_server_client_pair_uses_jars_and_package_names
 
 Result:  FAIL
 
