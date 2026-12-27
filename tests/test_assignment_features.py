@@ -1131,7 +1131,11 @@ class JavaWorkflowTests(unittest.TestCase):
         self.assertIn("chat.ChatClient", shell_call[0])
         self.assertEqual(
             evidence["console_commands"]["client"],
-            "java -cp classes" + os.pathsep + "lib/driver.jar chat.ChatClient",
+            "java -cp "
+            + os.pathsep.join(
+                ["classes", os.path.join("lib", "driver.jar")]
+            )
+            + " chat.ChatClient",
         )
         self.assertEqual(evidence["console"]["server"], "server ready")
         self.assertEqual(evidence["console"]["client"], "client got hi")
