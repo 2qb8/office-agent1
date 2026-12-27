@@ -1,16 +1,15 @@
 Office Agent test summary — Windows
-Run:     https://github.com/2qb8/office-agent1/actions/runs/52119075953
-Commit:  6733dc7 (2026-12-27T13:58Z)
+Run:     https://github.com/2qb8/office-agent1/actions/runs/52119620857
+Commit:  f9d7aec (2026-12-27T14:02Z)
 Python:  3.12.10, Windows 2025Server
 
-Suite:   421 tests in 31.5s
-Pass:    420
+Suite:   421 tests in 25.6s
+Pass:    421
 Skip:    0
-Fail:    1
+Fail:    0
 Error:   0
 
 Window tests (Tk): 22 of 22 ran, 0 skipped
 Skipped: none
-Failed:  test_server_client_pair_uses_jars_and_package_names
 
-Result:  FAIL
+Result:  PASS
