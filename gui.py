@@ -29,7 +29,9 @@ from agent.llm_factory import PROVIDERS
 from agent.ui import (
     APP_TITLE,
     LANGUAGES,
+    available_recipes,
     default_output_dir,
+    describe_recipe_result,
     describe_state,
     instruction_job_dir,
     is_instruction_file,
@@ -123,6 +125,20 @@ def _post_run(messages: queue.Queue, instruction: Path) -> None:
     # A saved plan runs first, then a job spec written into the brief,
     # then the model when one is configured.
     messages.put(run_instruction(instruction))
+
+
+def _post_recipe(messages: queue.Queue, job: Path, recipe: str) -> None:
+    """Run one recipe job off the Tk thread; never leave the window waiting."""
+
+    try:
+        from agent.recipe_pipeline import run_recipe_job
+
+        result = run_recipe_job(job, recipe=recipe or None)
+    except Exception as exc:
+        messages.put(("recipe_error", str(exc), None))
+        return
+
+    messages.put(("recipe", result, None))
 
 
 def _post_plan(messages: queue.Queue, instruction: Path) -> None:
@@ -230,6 +246,12 @@ class OfficeAgentWindow:
         self.chat_error_var = tk.StringVar()
         self.review_var = tk.BooleanVar(value=remembered_review())
 
+        self.recipe_job_var = tk.StringVar()
+        self.recipe_var = tk.StringVar()
+        self.recipe_names = available_recipes()
+        self.recipe_by_label: dict[str, str] = {}
+        self.recipe_running = False
+
         self.code_by_label = {
             label: code for code, label in LANGUAGES.items()
         }
@@ -297,9 +319,10 @@ class OfficeAgentWindow:
         body = ttk.Frame(self.root, style="Body.TFrame", padding=(18, 10, 18, 4))
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
-        body.rowconfigure(2, weight=1)
+        body.rowconfigure(3, weight=1)
 
         self._build_document_card(body)
+        self._build_recipe_card(body)
         self._build_ai_card(body)
         self._build_log(body)
         self._build_footer(body)
@@ -436,13 +459,68 @@ class OfficeAgentWindow:
             row=1, column=3, sticky="e", padx=(8, 0)
         )
 
+    def _build_recipe_card(self, parent: ttk.Frame) -> None:
+        self.recipe_card = ttk.LabelFrame(
+            parent,
+            style="Card.TLabelframe",
+            padding=(14, 8, 14, 12),
+        )
+        self.recipe_card.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        self.recipe_card.columnconfigure(1, weight=1)
+
+        self.recipe_job_label = ttk.Label(
+            self.recipe_card, style="Path.TLabel"
+        )
+        self.recipe_job_label.grid(row=0, column=0, sticky="w", pady=(2, 0))
+
+        self.recipe_job_entry = ttk.Entry(
+            self.recipe_card,
+            textvariable=self.recipe_job_var,
+            font=(self.family, 10),
+        )
+        self.recipe_job_entry.grid(
+            row=0, column=1, sticky="ew", padx=(12, 8), pady=(2, 0)
+        )
+
+        self.recipe_folder_button = ttk.Button(
+            self.recipe_card,
+            command=self.choose_recipe_folder,
+        )
+        self.recipe_folder_button.grid(
+            row=0, column=2, sticky="ew", pady=(2, 0)
+        )
+
+        self.recipe_label = ttk.Label(
+            self.recipe_card, style="Path.TLabel"
+        )
+        self.recipe_label.grid(row=1, column=0, sticky="w", pady=(6, 0))
+
+        self.recipe_combo = ttk.Combobox(
+            self.recipe_card,
+            textvariable=self.recipe_var,
+            state="readonly",
+            width=28,
+            font=(self.family, 10),
+        )
+        self.recipe_combo.grid(
+            row=1, column=1, sticky="w", padx=(12, 0), pady=(6, 0)
+        )
+
+        self.recipe_button = ttk.Button(
+            self.recipe_card,
+            command=self.run_recipe,
+        )
+        self.recipe_button.grid(
+            row=1, column=2, sticky="ew", padx=(8, 0), pady=(6, 0)
+        )
+
     def _build_ai_card(self, parent: ttk.Frame) -> None:
         self.ai_card = ttk.LabelFrame(
             parent,
             style="Card.TLabelframe",
             padding=(14, 8, 14, 10),
         )
-        self.ai_card.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        self.ai_card.grid(row=2, column=0, sticky="ew", pady=(12, 0))
         self.ai_card.columnconfigure(3, weight=1)
 
         self.provider_label = ttk.Label(
@@ -534,7 +612,7 @@ class OfficeAgentWindow:
             style="Card.TLabelframe",
             padding=(10, 4, 10, 8),
         )
-        self.log_card.grid(row=2, column=0, sticky="nsew", pady=(12, 0))
+        self.log_card.grid(row=3, column=0, sticky="nsew", pady=(12, 0))
         self.log_card.columnconfigure(0, weight=1)
         self.log_card.rowconfigure(0, weight=1)
 
@@ -586,10 +664,10 @@ class OfficeAgentWindow:
             textvariable=self.status_var,
             style="Status.TLabel",
         )
-        self.status_label.grid(row=3, column=0, sticky="w", pady=(6, 2))
+        self.status_label.grid(row=4, column=0, sticky="w", pady=(6, 2))
 
         footer = ttk.Frame(parent, style="Body.TFrame")
-        footer.grid(row=4, column=0, sticky="ew")
+        footer.grid(row=5, column=0, sticky="ew")
         footer.columnconfigure(5, weight=1)
 
         self.run_button = tk.Button(
@@ -789,6 +867,29 @@ class OfficeAgentWindow:
         )
 
         self.ai_card.configure(text=text(self.language, "ai_section"))
+        self.recipe_card.configure(
+            text=text(self.language, "recipe_section")
+        )
+        self.recipe_job_label.configure(
+            text=text(self.language, "recipe_job_folder")
+        )
+        self.recipe_folder_button.configure(
+            text=text(self.language, "browse")
+        )
+        self.recipe_label.configure(
+            text=text(self.language, "recipe_recipe")
+        )
+        self.recipe_button.configure(
+            text=text(
+                self.language,
+                (
+                    "recipe_running"
+                    if self.recipe_running
+                    else "recipe_run"
+                ),
+            )
+        )
+        self._refresh_recipe_choices()
         self.provider_label.configure(
             text=text(self.language, "provider")
         )
@@ -999,9 +1100,98 @@ class OfficeAgentWindow:
     # Running
     # ------------------------------------------------------------------
 
+    def choose_recipe_folder(self) -> None:
+        current = self.recipe_job_var.get().strip()
+        options: dict = {
+            "title": text(self.language, "recipe_select_folder"),
+        }
+
+        if current and Path(current).expanduser().is_dir():
+            options["initialdir"] = str(Path(current).expanduser())
+
+        chosen = filedialog.askdirectory(**options)
+
+        if not chosen:
+            return
+
+        self.recipe_job_var.set(str(Path(chosen).expanduser()))
+        self._set_status(text(self.language, "recipe_ready"))
+
+    def selected_recipe(self) -> str:
+        """The recipe name chosen in the list, or '' for pick automatically."""
+
+        return self.recipe_by_label.get(self.recipe_var.get(), "")
+
+    def _refresh_recipe_choices(self) -> None:
+        current = self.selected_recipe()
+        auto = text(self.language, "recipe_auto")
+
+        self.recipe_by_label = {auto: ""}
+
+        for name in self.recipe_names:
+            self.recipe_by_label[name] = name
+
+        self.recipe_combo.configure(values=list(self.recipe_by_label))
+
+        chosen = auto
+
+        for label, code in self.recipe_by_label.items():
+            if code == current:
+                chosen = label
+                break
+
+        self.recipe_var.set(chosen)
+
+    def run_recipe(self) -> None:
+        """Run the recipe pipeline on the job folder and chosen recipe."""
+
+        if self.running:
+            return
+
+        raw = self.recipe_job_var.get().strip()
+
+        if not raw:
+            self._set_status(text(self.language, "recipe_no_job"), FAILURE)
+            return
+
+        job = Path(raw).expanduser()
+
+        if not job.is_dir():
+            self._set_status(
+                text(self.language, "recipe_missing_job"), FAILURE
+            )
+            return
+
+        self._persist_ai()
+
+        recipe = self.selected_recipe()
+
+        self.output_var.set(str(job / "output"))
+        self.outputs = []
+        self.failed = False
+        self.recipe_running = True
+
+        self._clear_log()
+        self._set_running(True)
+
+        self._append(f"Job folder: {job}", "head")
+        self._append(
+            text(
+                self.language,
+                "recipe_started",
+                recipe=recipe or text(self.language, "recipe_auto"),
+            ),
+            "muted",
+        )
+        self._append("", None)
+
+        self._start_worker(_post_recipe, self.messages, job, recipe)
+
     def run_job(self) -> None:
         if self.running:
             return
+
+        self.recipe_running = False
 
         raw = self.instruction_var.get().strip()
 
@@ -1073,7 +1263,7 @@ class OfficeAgentWindow:
     def stop_job(self) -> None:
         """Stop before the next step; the current one is allowed to finish."""
 
-        if not self.running:
+        if not self.running or self.recipe_running:
             return
 
         if self.cancel is not None:
@@ -1186,6 +1376,42 @@ class OfficeAgentWindow:
             self._show_plan(runtime, plan)
             return
 
+        if kind == "recipe":
+            result = payload
+
+            for line, tag in describe_recipe_result(result):
+                self._append(line, tag or None)
+
+            self.recipe_running = False
+            self.outputs = []
+
+            output = result.get("output")
+
+            if output:
+                output_path = Path(str(output))
+                self.outputs = [str(output_path)]
+                self.output_var.set(str(output_path.parent))
+
+            self.failed = not result.get("ok")
+            self._set_running(False)
+
+            status = str(
+                result.get("status")
+                or ("ok" if result.get("ok") else "failed")
+            )
+
+            if result.get("ok"):
+                self._set_status(
+                    text(self.language, "recipe_done", status=status),
+                    SUCCESS,
+                )
+            else:
+                self._set_status(
+                    text(self.language, "recipe_failed", status=status),
+                    FAILURE,
+                )
+            return
+
         if kind == "chat_plan":
             runtime, plan, token = payload
 
@@ -1252,6 +1478,7 @@ class OfficeAgentWindow:
             self.ai_status_label.configure(foreground=FAILURE)
             return
 
+        self.recipe_running = False
         self._set_running(False)
         self.failed = True
 
@@ -1305,7 +1532,29 @@ class OfficeAgentWindow:
         )
 
         self.stop_button.configure(
-            state="normal" if running else "disabled"
+            state=(
+                "normal"
+                if running and not self.recipe_running
+                else "disabled"
+            )
+        )
+        recipe_state = "disabled" if running else "normal"
+
+        self.recipe_folder_button.configure(state=recipe_state)
+        self.recipe_job_entry.configure(state=recipe_state)
+        self.recipe_combo.configure(
+            state="disabled" if running else "readonly"
+        )
+        self.recipe_button.configure(
+            state=recipe_state,
+            text=text(
+                self.language,
+                (
+                    "recipe_running"
+                    if running and self.recipe_running
+                    else "recipe_run"
+                ),
+            ),
         )
         self.review_check.configure(
             state="disabled" if running else "normal"
@@ -1418,6 +1667,11 @@ class OfficeAgentWindow:
             f"log: {self._log_path()}",
             f"status: {self.status_var.get()}",
         ]
+
+        recipe_job = self.recipe_job_var.get().strip()
+
+        if recipe_job:
+            lines.insert(2, f"recipe job: {recipe_job}")
 
         lines.extend(self.outputs)
 
@@ -2023,6 +2277,8 @@ class OfficeAgentWindow:
             "ai_status_var",
             "chat_error_var",
             "review_var",
+            "recipe_job_var",
+            "recipe_var",
         ):
             setattr(self, name, None)
 

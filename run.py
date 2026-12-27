@@ -197,6 +197,50 @@ def command_report(arguments: argparse.Namespace) -> int:
     return 0 if result["checked"] else 1
 
 
+def command_recipe(arguments: argparse.Namespace) -> int:
+    """Run the recipe-first pipeline on a job folder."""
+
+    from agent.recipe_pipeline import run_recipe_job
+
+    result = run_recipe_job(
+        Path(arguments.job),
+        brief=Path(arguments.brief) if arguments.brief else None,
+        recipe=arguments.recipe,
+        use_ai=False if arguments.no_ai else None,
+        allow_untrusted=arguments.allow_code,
+    )
+
+    if result.get("output"):
+        print(f"Output: {result['output']}")
+
+    if result.get("recipe"):
+        print(f"Recipe: {result['recipe']}")
+
+    print(f"Status: {result['status']}")
+
+    if result.get("from_cache"):
+        print("Spec:    reused from the job cache (no model call)")
+
+    if result.get("fields"):
+        for name, value in result["fields"].items():
+            print(f"Field {name}: {value}")
+
+    for fact in result.get("missing_facts") or []:
+        print(f"Missing fact: {fact}")
+
+    failures = result.get("failures") or []
+
+    if failures:
+        print("Check:  " + "; ".join(failures))
+    elif result.get("error"):
+        print(f"Error:  {result['error']}")
+
+    if result.get("request_path"):
+        print(f"Request: {result['request_path']}")
+
+    return 0 if result["ok"] else 1
+
+
 def command_tools() -> int:
     registry = build_registry()
 
@@ -487,6 +531,24 @@ def build_parser() -> argparse.ArgumentParser:
     report_parser.add_argument("--db-password", default=None)
     report_parser.add_argument("--db-name", default=None)
 
+    recipe_parser = subparsers.add_parser(
+        "recipe",
+        help="Build office files from a shipped recipe",
+    )
+    recipe_parser.add_argument("job")
+    recipe_parser.add_argument("--recipe", default=None)
+    recipe_parser.add_argument("--brief", default=None)
+    recipe_parser.add_argument(
+        "--allow-code",
+        action="store_true",
+        help="Confirm that the assignment's code may run on this machine.",
+    )
+    recipe_parser.add_argument(
+        "--no-ai",
+        action="store_true",
+        help="Do not call a model; use only local rules and cached specs.",
+    )
+
     subparsers.add_parser(
         "tools",
         help="List tools and their actions",
@@ -528,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
         argv
         and not argv[0].startswith("-")
         and argv[0]
-        not in {"run", "init", "report", "tools", "ai"}
+        not in {"run", "init", "report", "recipe", "tools", "ai"}
     ):
         argv.insert(0, "run")
 
@@ -553,6 +615,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if arguments.command == "report":
         return command_report(arguments)
+
+    if arguments.command == "recipe":
+        return command_recipe(arguments)
 
     if arguments.command == "tools":
         return command_tools()

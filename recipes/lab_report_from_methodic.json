@@ -1,0 +1,141 @@
+{
+  "name": "lab_report_from_methodic",
+  "title": "Lab report from a methodic",
+  "description": "Read a methodic PDF or DOCX, run its Java code, collect real evidence and build a formatted, checked report DOCX.",
+  "when_it_fits": "The input is a lab methodic (DOCX or PDF) with tasks and Java code, and the user wants a finished lab report with code listings, real console output and a conclusion.",
+  "required_inputs": [
+    {
+      "name": "methodic",
+      "description": "A methodic PDF or DOCX with the task text and a complete Java class",
+      "suffixes": [".docx", ".pdf"]
+    }
+  ],
+  "spec_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["assignment", "output"],
+    "properties": {
+      "assignment": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^inputs/.+\\.(docx|pdf)$"
+      },
+      "output": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^output/.+\\.docx$"
+      },
+      "title": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "allow_untrusted": {
+        "type": "boolean"
+      },
+      "db": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "host": { "type": "string" },
+          "port": { "type": ["integer", "string"] },
+          "user": { "type": "string" },
+          "password": { "type": "string" },
+          "database": { "type": "string" }
+        }
+      },
+      "text_fields": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "conclusion": {
+            "type": "string",
+            "maxLength": 1200,
+            "description": "model fills later: a short conclusion that states the real compile exit code and real console result"
+          }
+        }
+      },
+      "missing_inputs": {
+        "type": "array",
+        "items": { "type": "string" }
+      },
+      "unsupported": {
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    }
+  },
+  "build_steps": [
+    {
+      "id": "read_assignment",
+      "description": "Read the methodic text, tasks, Java listings and pictures",
+      "tool": "report",
+      "action": "from_assignment"
+    },
+    {
+      "id": "run_code",
+      "description": "Write, compile and run the code; keep the real output",
+      "tool": "code",
+      "action": "run"
+    },
+    {
+      "id": "fill_fields",
+      "description": "Fill marked text fields from real evidence, one small call per field",
+      "engine": "field_writer"
+    },
+    {
+      "id": "build_report",
+      "description": "Build the report DOCX with academic formatting, TOC and metadata",
+      "engine": "report_engine.build"
+    },
+    {
+      "id": "check_report",
+      "description": "Check the spec match, sections, captions, metadata, layout and evidence",
+      "engine": "report_engine.check"
+    }
+  ],
+  "checks": [
+    "spec_match",
+    "required_sections",
+    "caption_numbering",
+    "metadata",
+    "layout",
+    "evidence"
+  ],
+  "required_sections": [
+    "1. Задание",
+    "2. Краткая теория",
+    "3. Ход работы",
+    "4. Код и пояснения",
+    "5. Выводы"
+  ],
+  "fields": [
+    {
+      "name": "conclusion",
+      "description": "Short conclusion about the real run: state the real compile exit code and the real console result.",
+      "word_limit": 80,
+      "required": false,
+      "sources": ["assignment.tasks", "evidence.compile", "evidence.console"]
+    }
+  ],
+  "prompt_version": {
+    "recipe_picker": "v1",
+    "planner": "v1",
+    "field_writer": "v1",
+    "repair": "v1"
+  },
+  "example_spec": {
+    "assignment": "inputs/methodic.docx",
+    "output": "output/report.docx",
+    "title": [],
+    "allow_untrusted": false,
+    "db": {},
+    "text_fields": {
+      "conclusion": ""
+    },
+    "missing_inputs": [],
+    "unsupported": []
+  }
+}

@@ -121,6 +121,20 @@ STRINGS: dict[str, dict[str, str]] = {
         "chat_ready": "Plan accepted from the chatbot.",
         "chat_invalid": "That plan cannot run: {error}",
         "chat_failed": "Could not build the request: {error}",
+        "recipe_section": "Recipe job",
+        "recipe_job_folder": "Job folder",
+        "recipe_recipe": "Recipe",
+        "recipe_auto": "Pick automatically",
+        "recipe_run": "Run recipe",
+        "recipe_running": "Running recipe…",
+        "recipe_ready": "Choose a job folder, then press Run recipe.",
+        "recipe_no_job": "Choose a job folder first.",
+        "recipe_missing_job": "That job folder does not exist.",
+        "recipe_select_folder": "Select the job folder",
+        "recipe_started": "Running recipe: {recipe}",
+        "recipe_done": "Recipe finished — {status}.",
+        "recipe_failed": "Recipe stopped — {status}.",
+        "recipe_error": "Recipe failed: {error}",
     },
     "ru": {
         "subtitle": "Документ с инструкцией на входе — готовые файлы на выходе.",
@@ -216,6 +230,20 @@ STRINGS: dict[str, dict[str, str]] = {
         "chat_ready": "План из чатбота принят.",
         "chat_invalid": "Такой план выполнить нельзя: {error}",
         "chat_failed": "Не удалось собрать запрос: {error}",
+        "recipe_section": "Задание по рецепту",
+        "recipe_job_folder": "Папка задания",
+        "recipe_recipe": "Рецепт",
+        "recipe_auto": "Выбрать автоматически",
+        "recipe_run": "Запустить рецепт",
+        "recipe_running": "Выполняется рецепт…",
+        "recipe_ready": "Выберите папку задания и нажмите «Запустить рецепт».",
+        "recipe_no_job": "Сначала выберите папку задания.",
+        "recipe_missing_job": "Папка задания не найдена.",
+        "recipe_select_folder": "Выберите папку задания",
+        "recipe_started": "Выполняется рецепт: {recipe}",
+        "recipe_done": "Рецепт выполнен — {status}.",
+        "recipe_failed": "Рецепт остановлен — {status}.",
+        "recipe_error": "Ошибка рецепта: {error}",
     },
 }
 
@@ -372,6 +400,84 @@ def default_output_dir(instruction: Path) -> Path:
 
 def is_instruction_file(path: Path) -> bool:
     return Path(path).suffix.lower() in INSTRUCTION_SUFFIXES
+
+
+def available_recipes() -> list[str]:
+    """Names of the shipped recipes, for the window's recipe list."""
+
+    try:
+        from agent.recipes import load_recipes
+
+        return [recipe.name for recipe in load_recipes()]
+    except Exception:
+        return []
+
+
+def describe_recipe_result(result: dict[str, Any]) -> list[tuple[str, str]]:
+    """Log lines and tags for one recipe job result."""
+
+    lines: list[tuple[str, str]] = []
+    recipe = result.get("recipe")
+
+    if recipe:
+        lines.append((f"Recipe: {recipe}", "head"))
+
+    status = result.get("status") or (
+        "ok" if result.get("ok") else "failed"
+    )
+
+    lines.append((f"Status: {status}", "muted"))
+
+    if result.get("from_cache"):
+        lines.append(("Model: not called (spec from job cache)", "muted"))
+    elif result.get("model_route"):
+        lines.append((f"Model: {result['model_route']}", "muted"))
+
+    for name, value in (result.get("fields") or {}).items():
+        lines.append((f"Field {name}: {value}", ""))
+
+    for fact in result.get("missing_facts") or []:
+        lines.append((f"[MISSING] {fact}", "fail"))
+
+    checks = result.get("checks") or []
+
+    for check in checks:
+        name = check.get("name", "check")
+
+        if check.get("ok"):
+            lines.append((f"[OK] {name}", "ok"))
+            continue
+
+        lines.append((f"[FAIL] {name}", "fail"))
+
+        for message in check.get("messages") or []:
+            lines.append((f"    {message}", "fail"))
+
+    failures = result.get("failures") or []
+    error = result.get("error")
+
+    if not checks:
+        for failure in failures:
+            lines.append((f"[FAIL] {failure}", "fail"))
+
+        if error and error not in failures:
+            lines.append((f"[FAIL] {error}", "fail"))
+
+    for note in result.get("model_notes") or []:
+        lines.append((f"Note: {note}", "muted"))
+
+    if result.get("repair_rounds"):
+        lines.append(
+            (f"Repair rounds: {result['repair_rounds']}", "muted")
+        )
+
+    if result.get("output"):
+        lines.append((f"Output: {result['output']}", "path"))
+
+    if result.get("request_path"):
+        lines.append((f"Request: {result['request_path']}", "path"))
+
+    return lines
 
 
 def describe_state(state) -> list[str]:

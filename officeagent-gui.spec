@@ -19,6 +19,8 @@ datas = (
     + [("assets", "assets")]
     # The example a new user can run without finding a file first.
     + [("examples/sales-pack", "examples/sales-pack")]
+    # Recipe and prompt data files ship with the executable.
+    + [("recipes", "recipes"), ("prompts", "prompts")]
 )
 binaries = []
 hiddenimports = []

@@ -59,6 +59,8 @@ JOB_FILES = {
     # the packet is profiled: a crash note is not packet content.
     "self-test-crash.txt",
     "instruction_template.docx",
+    "recipe-spec-cache.json",
+    "recipe-plan-request.md",
 }
 
 

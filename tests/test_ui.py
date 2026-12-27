@@ -977,6 +977,78 @@ class ConfigCheckingFactoryTests(unittest.TestCase):
         self.assertIn("never reached the planner", str(caught.exception))
 
 
+class RecipeResultTests(unittest.TestCase):
+    def test_available_recipes_lists_the_shipped_recipes(self):
+        self.assertIn("lab_report_from_methodic", ui.available_recipes())
+        self.assertIn("xlsx_data_task", ui.available_recipes())
+
+    def test_a_checked_recipe_result_lists_fields_checks_and_output(self):
+        result = {
+            "ok": True,
+            "status": "ok",
+            "recipe": "lab_report_from_methodic",
+            "fields": {"title": "Лабораторная работа"},
+            "checks": [
+                {"name": "spec_match", "ok": True, "messages": []},
+                {"name": "layout", "ok": True, "messages": []},
+            ],
+            "output": "/tmp/job/output/report.docx",
+            "model_route": "cache",
+            "from_cache": True,
+        }
+
+        text_lines = "\n".join(
+            line for line, _ in ui.describe_recipe_result(result)
+        )
+
+        self.assertIn("Recipe: lab_report_from_methodic", text_lines)
+        self.assertIn("Status: ok", text_lines)
+        self.assertIn("[OK] spec_match", text_lines)
+        self.assertIn("Field title: Лабораторная работа", text_lines)
+        self.assertIn("not called", text_lines)
+        self.assertIn("Output: /tmp/job/output/report.docx", text_lines)
+
+    def test_a_failed_recipe_result_shows_check_messages(self):
+        result = {
+            "ok": False,
+            "status": "check_failed",
+            "recipe": "lab_report_from_methodic",
+            "checks": [
+                {
+                    "name": "evidence",
+                    "ok": False,
+                    "messages": ["no console output"],
+                }
+            ],
+            "failures": ["evidence: no console output"],
+            "missing_facts": ["compile exit code"],
+        }
+
+        lines = ui.describe_recipe_result(result)
+        text_lines = "\n".join(line for line, _ in lines)
+
+        self.assertIn("Status: check_failed", text_lines)
+        self.assertIn("[FAIL] evidence", text_lines)
+        self.assertIn("    no console output", text_lines)
+        self.assertIn("[MISSING] compile exit code", text_lines)
+
+    def test_a_stopped_recipe_result_shows_the_reason(self):
+        result = {
+            "ok": False,
+            "status": "missing_inputs",
+            "recipe": "lab_report_from_methodic",
+            "failures": ["missing input: methodic"],
+            "error": "Missing required input(s): methodic",
+        }
+
+        text_lines = "\n".join(
+            line for line, _ in ui.describe_recipe_result(result)
+        )
+
+        self.assertIn("[FAIL] missing input: methodic", text_lines)
+        self.assertIn("Missing required input(s): methodic", text_lines)
+
+
 class GuiModuleTests(unittest.TestCase):
     def test_gui_module_compiles(self):
         source = Path(__file__).resolve().parent.parent / "gui.py"
@@ -1096,6 +1168,148 @@ class GuiWindowTests(unittest.TestCase):
             self.window.status_var.get(),
             ui.text(self.window.language, "no_instruction"),
         )
+
+    def test_recipe_section_lists_recipes_and_auto(self):
+        values = list(self.window.recipe_combo.cget("values"))
+
+        self.assertIn(
+            ui.text(self.window.language, "recipe_auto"), values
+        )
+        self.assertIn("lab_report_from_methodic", values)
+        self.assertEqual(self.window.selected_recipe(), "")
+
+    def test_recipe_run_without_folder_explains(self):
+        self.window.recipe_job_var.set("")
+        self.window.run_recipe()
+
+        self.assertEqual(
+            self.window.status_var.get(),
+            ui.text(self.window.language, "recipe_no_job"),
+        )
+
+    def test_recipe_run_uses_the_pipeline_and_shows_checks(self):
+        job = Path(self._settings.name) / "recipe-job"
+        job.mkdir()
+
+        output = job / "output" / "report.docx"
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"placeholder")
+
+        result = {
+            "ok": True,
+            "status": "ok",
+            "recipe": "lab_report_from_methodic",
+            "fields": {"conclusion": "Вывод"},
+            "checks": [
+                {"name": "spec_match", "ok": True, "messages": []}
+            ],
+            "failures": [],
+            "output": str(output),
+            "from_cache": True,
+            "model_route": "cache",
+        }
+        calls = []
+
+        def fake_run(job_arg, recipe=None, **kwargs):
+            calls.append((Path(job_arg), recipe))
+
+            return result
+
+        self.window.recipe_job_var.set(str(job))
+        self.window.recipe_combo.set("lab_report_from_methodic")
+
+        self.assertEqual(
+            self.window.selected_recipe(), "lab_report_from_methodic"
+        )
+
+        with mock.patch(
+            "agent.recipe_pipeline.run_recipe_job", fake_run
+        ):
+            self.window.run_recipe()
+
+            self.assertTrue(
+                self._wait_for_run(), "the recipe run never finished"
+            )
+
+        self.assertEqual(calls, [(job, "lab_report_from_methodic")])
+
+        log = self.window.log.get("1.0", "end")
+
+        self.assertIn("Status: ok", log)
+        self.assertIn("[OK] spec_match", log)
+        self.assertIn("Field conclusion: Вывод", log)
+        self.assertIn(str(output), log)
+        self.assertEqual(
+            self.window.status_var.get(),
+            ui.text(self.window.language, "recipe_done", status="ok"),
+        )
+        self.assertEqual(self.window.output_var.get(), str(output.parent))
+        self.assertEqual(self.window.outputs, [str(output)])
+        self.assertEqual(str(self.window.open_button.cget("state")), "normal")
+        self.assertFalse(self.window.failed)
+
+    def test_recipe_failure_shows_the_check_messages(self):
+        job = Path(self._settings.name) / "recipe-fail"
+        job.mkdir()
+
+        result = {
+            "ok": False,
+            "status": "check_failed",
+            "recipe": "lab_report_from_methodic",
+            "checks": [
+                {
+                    "name": "evidence",
+                    "ok": False,
+                    "messages": ["no console output"],
+                }
+            ],
+            "failures": ["evidence: no console output"],
+        }
+
+        self.window.recipe_job_var.set(str(job))
+
+        with mock.patch(
+            "agent.recipe_pipeline.run_recipe_job",
+            lambda *args, **kwargs: result,
+        ):
+            self.window.run_recipe()
+
+            self.assertTrue(
+                self._wait_for_run(), "the recipe run never finished"
+            )
+
+        log = self.window.log.get("1.0", "end")
+
+        self.assertIn("[FAIL] evidence", log)
+        self.assertIn("no console output", log)
+        self.assertTrue(self.window.failed)
+        self.assertIn(
+            "check_failed", self.window.status_var.get()
+        )
+
+    def test_recipe_pipeline_error_is_shown_not_crashed(self):
+        job = Path(self._settings.name) / "recipe-crash"
+        job.mkdir()
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        self.window.recipe_job_var.set(str(job))
+
+        with mock.patch(
+            "agent.recipe_pipeline.run_recipe_job", broken
+        ):
+            self.window.run_recipe()
+
+            self.assertTrue(
+                self._wait_for_run(), "the recipe run never finished"
+            )
+
+        self.assertTrue(self.window.failed)
+        self.assertIn(
+            "boom", self.window.log.get("1.0", "end")
+        )
+        self.assertFalse(self.window.running)
 
     def test_ai_section_opens_on_a_preset(self):
         self.assertIn(

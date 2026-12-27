@@ -17,6 +17,8 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files
 datas = (
     collect_data_files("docx", include_py_files=True)
     + collect_data_files("openpyxl")
+    # Recipe and prompt data files ship with the executable.
+    + [("recipes", "recipes"), ("prompts", "prompts")]
 )
 binaries = []
 hiddenimports = []

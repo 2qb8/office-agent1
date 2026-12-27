@@ -1,0 +1,1455 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from docx import Document
+from openpyxl import Workbook
+
+from agent import field_writer, prompts, report_engine, router
+from agent.models import ToolResult
+from agent.recipe_pipeline import (
+    MAX_REPAIR_ROUNDS,
+    build_input_profile,
+    load_cached_spec,
+    pick_recipe_offline,
+    run_recipe_job,
+    run_repair_loop,
+    save_cached_spec,
+    validate_spec_paths,
+)
+from agent.recipes import (
+    RecipeError,
+    load_recipe,
+    load_recipes,
+    recipe_summary,
+    recipes_dir,
+    validate_recipe,
+    validate_spec,
+)
+from run import main
+
+
+HELLO_CODE = (
+    "public class Hello {\n"
+    "  public static void main(String[] args) {\n"
+    '    System.out.println("hi");\n'
+    "  }\n"
+    "}\n"
+)
+
+THEORY = (
+    "Клиент-серверная архитектура — это структура приложений, в которой "
+    "клиенты запрашивают ресурсы у сервера, а сервер отвечает на эти "
+    "запросы. Такой обмен поддерживает сетевая транзакция."
+)
+
+
+def make_methodic(path: Path, extra: str | None = None) -> None:
+    document = Document()
+    document.add_paragraph("Лабораторная работа Тест")
+    document.add_paragraph("1. Написать программу на Java.")
+    document.add_paragraph(THEORY)
+
+    for line in HELLO_CODE.splitlines():
+        document.add_paragraph(line)
+
+    if extra:
+        document.add_paragraph(extra)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document.save(path)
+
+
+class FakeCode:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def run(self, action: str, arguments: dict) -> ToolResult:
+        self.calls.append((action, arguments))
+
+        if action == "write":
+            path = Path(arguments["path"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(arguments["content"], encoding="utf-8")
+            return ToolResult(success=True, data={"path": str(path)})
+
+        if action == "run":
+            command = arguments["command"]
+            compiled = isinstance(command, list) and "-d" in command
+            return ToolResult(
+                success=True,
+                data={
+                    "stdout": "compiled\n" if compiled else "hi\n",
+                    "stderr": "",
+                    "exit_code": 0,
+                    "log_path": "log",
+                },
+            )
+
+        raise AssertionError(action)
+
+
+class FakeRegistry:
+    def __init__(self, code: FakeCode) -> None:
+        self.code = code
+
+    def get(self, name: str):
+        return self.code
+
+
+class ScriptedLLM:
+    """Answers the recipe picker, planner, field writer and repair prompts."""
+
+    def __init__(
+        self,
+        recipe: str = "lab_report_from_methodic",
+        spec: dict | None = None,
+        field_text: str = "Программа Hello скомпилирована, код возврата 0. Программа вывела: «hi».",
+        missing_facts: list[str] | None = None,
+        repair: dict | None = None,
+    ) -> None:
+        self.recipe = recipe
+        self.spec = spec
+        self.field_text = field_text
+        self.missing_facts = missing_facts or []
+        self.repair = repair
+        self.calls: list[str] = []
+
+    def generate(self, messages, **kwargs):
+        system = messages[0]["content"]
+        self.calls.append(system)
+
+        if "You choose one recipe" in system:
+            return json.dumps(
+                {
+                    "recipe": self.recipe,
+                    "missing_inputs": [],
+                    "reason": "test pick",
+                }
+            )
+
+        if "You build the spec" in system:
+            spec = self.spec
+
+            if spec is None:
+                spec = {
+                    "assignment": "inputs/methodic.docx",
+                    "output": "output/report.docx",
+                    "title": [],
+                    "allow_untrusted": False,
+                    "db": {},
+                    "text_fields": {"conclusion": ""},
+                }
+
+            return json.dumps(spec)
+
+        if "You write one text field" in system:
+            return json.dumps(
+                {
+                    "text": self.field_text,
+                    "missing_facts": self.missing_facts,
+                }
+            )
+
+        if "You repair a spec" in system:
+            if self.repair is None:
+                return json.dumps(
+                    {"status": "needs_human", "reason": "test stop"}
+                )
+
+            if callable(self.repair):
+                return self.repair(messages)
+
+            return json.dumps(self.repair)
+
+        raise AssertionError(system[:80])
+
+    def count(self, fragment: str) -> int:
+        return sum(1 for item in self.calls if fragment in item)
+
+
+# ----------------------------------------------------------------------
+# Recipe schema
+# ----------------------------------------------------------------------
+
+
+class RecipeTests(unittest.TestCase):
+    def test_all_starter_recipes_load_and_examples_validate(self):
+        recipes = load_recipes()
+
+        self.assertEqual(
+            [recipe.name for recipe in recipes],
+            [
+                "docx_edit_format",
+                "lab_report_from_methodic",
+                "xlsx_data_task",
+            ],
+        )
+
+        for recipe in recipes:
+            self.assertTrue(recipe.description)
+            self.assertTrue(recipe.when_it_fits)
+            self.assertTrue(recipe.required_inputs)
+            self.assertTrue(recipe.build_steps)
+            self.assertTrue(recipe.checks)
+            self.assertIsInstance(recipe.prompt_version, dict)
+
+            for field in recipe.fields:
+                self.assertGreater(field["word_limit"], 0)
+
+            self.assertEqual(
+                validate_spec(recipe, recipe.example_spec),
+                [],
+                recipe.name,
+            )
+
+            for prompt_name, version in recipe.prompt_version.items():
+                prompts.load_prompt(prompt_name, version)
+
+    def test_recipe_schema_rejects_missing_required_field(self):
+        data = json.loads(
+            (recipes_dir() / "lab_report_from_methodic.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        del data["checks"]
+
+        problems = validate_recipe(data)
+
+        self.assertTrue(
+            any("checks" in problem for problem in problems),
+            problems,
+        )
+
+    def test_recipe_schema_rejects_bad_check_and_empty_steps(self):
+        data = json.loads(
+            (recipes_dir() / "lab_report_from_methodic.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        data["checks"] = ["magic"]
+        data["build_steps"] = []
+
+        problems = validate_recipe(data)
+
+        self.assertTrue(any("checks[0]" in item for item in problems), problems)
+        self.assertTrue(any("build_steps" in item for item in problems), problems)
+
+    def test_spec_schema_rejects_unknown_field_and_bad_paths(self):
+        recipe = load_recipe("lab_report_from_methodic")
+
+        problems = validate_spec(
+            recipe,
+            {
+                "assignment": "../outside.docx",
+                "output": "report.docx",
+                "invented": True,
+            },
+        )
+
+        joined = "\n".join(problems)
+
+        self.assertIn("unknown field 'invented'", joined)
+        self.assertIn("$.assignment", joined)
+        self.assertIn("$.output", joined)
+
+    def test_spec_schema_rejects_missing_required_fields(self):
+        recipe = load_recipe("lab_report_from_methodic")
+        problems = validate_spec(recipe, {"assignment": "inputs/a.docx"})
+
+        self.assertTrue(
+            any("'output'" in problem for problem in problems),
+            problems,
+        )
+
+    def test_docx_edit_recipe_limits_tools_to_word_side(self):
+        recipe = load_recipe("docx_edit_format")
+        spec = json.loads(json.dumps(recipe.example_spec))
+        spec["steps"][0]["tool"] = "excel"
+
+        problems = validate_spec(recipe, spec)
+
+        self.assertTrue(any("$.steps[0].tool" in item for item in problems), problems)
+
+    def test_recipe_summary_names_inputs(self):
+        summary = recipe_summary(load_recipe("lab_report_from_methodic"))
+
+        self.assertIn("lab_report_from_methodic", summary)
+        self.assertIn("methodic", summary)
+        self.assertIn(".pdf", summary)
+
+
+# ----------------------------------------------------------------------
+# Prompt loading
+# ----------------------------------------------------------------------
+
+
+class PromptTests(unittest.TestCase):
+    def test_all_prompt_files_load_with_three_sections(self):
+        for name in ("recipe_picker", "planner", "field_writer", "repair"):
+            prompt = prompts.load_prompt(name, "v1")
+
+            self.assertTrue(prompt.system.strip())
+            self.assertTrue(prompt.template.strip())
+            self.assertTrue(prompt.settings.strip())
+            self.assertEqual(prompt.name, name)
+            self.assertEqual(prompt.version, "v1")
+            self.assertIn("temperature", prompt.settings.lower())
+
+    def test_template_renders_values_and_rejects_missing(self):
+        prompt = prompts.load_prompt("recipe_picker", "v1")
+        rendered = prompt.render(
+            {
+                "brief_summary": "Lab report",
+                "file_list": "inputs/methodic.docx",
+                "recipe_list": "- lab_report_from_methodic",
+            }
+        )
+
+        self.assertIn("Lab report", rendered)
+        self.assertIn("inputs/methodic.docx", rendered)
+        self.assertNotIn("{{", rendered)
+
+        with self.assertRaises(prompts.PromptError):
+            prompt.render({"brief_summary": "Lab report"})
+
+    def test_missing_prompt_version_is_an_error(self):
+        with self.assertRaises(prompts.PromptError):
+            prompts.load_prompt("planner", "v99")
+
+    def test_settings_parse_to_a_mapping(self):
+        prompt = prompts.load_prompt("recipe_picker", "v1")
+        settings = prompts.parse_settings(prompt.settings)
+
+        self.assertEqual(settings.get("temperature"), "0")
+
+
+# ----------------------------------------------------------------------
+# Router order
+# ----------------------------------------------------------------------
+
+
+class RouterTests(unittest.TestCase):
+    def names(self, env, ollama=False):
+        return [
+            route.name
+            for route in router.route_candidates(
+                env,
+                probe_ollama=lambda url: ollama,
+            )
+        ]
+
+    def test_order_is_free_first_ending_with_chatbot(self):
+        self.assertEqual(
+            self.names({}),
+            [
+                "bundled",
+                "ollama",
+                "gemini",
+                "openrouter-free",
+                "chatbot",
+            ],
+        )
+
+    def test_bundled_qwen_is_first_when_enabled(self):
+        env = {
+            "OFFICE_AGENT_BUNDLED_MODEL": "1",
+            "LLM_PROVIDER": "gemini",
+            "LLM_API_KEY": "key",
+        }
+        route = router.select_route(env, probe_ollama=lambda url: True)
+
+        self.assertEqual(route.name, "bundled")
+
+    def test_ollama_is_second_when_listening(self):
+        env = {"LLM_PROVIDER": "gemini", "LLM_API_KEY": "key"}
+        route = router.select_route(env, probe_ollama=lambda url: True)
+
+        self.assertEqual(route.name, "ollama")
+
+    def test_ollama_configured_is_ready_without_probe(self):
+        env = {"LLM_PROVIDER": "ollama"}
+        route = router.select_route(env, probe_ollama=lambda url: False)
+
+        self.assertEqual(route.name, "ollama")
+
+    def test_gemini_free_is_next(self):
+        env = {"LLM_PROVIDER": "gemini", "LLM_API_KEY": "key"}
+        route = router.select_route(env, probe_ollama=lambda url: False)
+
+        self.assertEqual(route.name, "gemini")
+
+    def test_openrouter_needs_a_free_model(self):
+        paid = {
+            "LLM_PROVIDER": "openrouter",
+            "LLM_API_KEY": "key",
+            "LLM_MODEL": "google/gemini-2.0-flash-001",
+        }
+        free = {
+            "LLM_PROVIDER": "openrouter",
+            "LLM_API_KEY": "key",
+            "LLM_MODEL": "some/model:free",
+        }
+
+        self.assertEqual(
+            router.select_route(paid, probe_ollama=lambda url: False).name,
+            "chatbot",
+        )
+        self.assertEqual(
+            router.select_route(free, probe_ollama=lambda url: False).name,
+            "openrouter-free",
+        )
+
+    def test_paid_provider_is_never_the_default(self):
+        env = {
+            "LLM_PROVIDER": "openai",
+            "LLM_API_KEY": "key",
+            "LLM_MODEL": "gpt-4o-mini",
+        }
+
+        self.assertEqual(
+            router.select_route(env, probe_ollama=lambda url: False).name,
+            "chatbot",
+        )
+
+        route = router.select_route({}, probe_ollama=lambda url: False)
+        self.assertEqual(route.name, "chatbot")
+        self.assertIsNone(router.create_route_llm(route, {}))
+
+    def test_describe_lists_every_route_in_order(self):
+        text = router.describe_routes({}, probe_ollama=lambda url: False)
+
+        self.assertIn("bundled", text)
+        self.assertIn("chatbot", text)
+        self.assertLess(text.index("bundled"), text.index("ollama"))
+        self.assertLess(text.index("gemini"), text.index("chatbot"))
+
+
+# ----------------------------------------------------------------------
+# Field writer grounding
+# ----------------------------------------------------------------------
+
+
+class OneReplyLLM:
+    def __init__(self, reply: str) -> None:
+        self.reply = reply
+        self.calls = 0
+
+    def generate(self, messages, **kwargs):
+        self.calls += 1
+        return self.reply
+
+
+class FieldWriterTests(unittest.TestCase):
+    def field(self, word_limit: int = 20) -> dict:
+        return {
+            "name": "conclusion",
+            "description": "Short conclusion about the real run.",
+            "word_limit": word_limit,
+        }
+
+    def extracts(self) -> str:
+        return "compile exit code 0; console printed hi"
+
+    def test_grounded_field_is_accepted(self):
+        llm = OneReplyLLM(
+            json.dumps(
+                {
+                    "text": "Код возврата 0. Программа вывела: «hi».",
+                    "missing_facts": [],
+                }
+            )
+        )
+        result = field_writer.write_field(
+            llm,
+            self.field(),
+            "Сделать отчёт",
+            self.extracts(),
+        )
+
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(llm.calls, 1)
+        self.assertIn("«hi»", result["text"])
+
+    def test_number_not_in_extracts_is_rejected(self):
+        llm = OneReplyLLM(
+            json.dumps({"text": "Код возврата 7.", "missing_facts": []})
+        )
+        result = field_writer.write_field(
+            llm,
+            self.field(),
+            "brief",
+            self.extracts(),
+        )
+
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["status"], "rejected")
+        self.assertTrue(
+            any("number 7" in item for item in result["reasons"]),
+            result["reasons"],
+        )
+
+    def test_quote_not_in_extracts_is_rejected(self):
+        llm = OneReplyLLM(
+            json.dumps(
+                {
+                    "text": "Код возврата 0. Программа вывела: «bye».",
+                    "missing_facts": [],
+                }
+            )
+        )
+        result = field_writer.write_field(
+            llm,
+            self.field(),
+            "brief",
+            self.extracts(),
+        )
+
+        self.assertFalse(result["accepted"])
+        self.assertTrue(
+            any("«bye»" in item for item in result["reasons"]),
+            result["reasons"],
+        )
+
+    def test_word_limit_is_enforced(self):
+        llm = OneReplyLLM(
+            json.dumps(
+                {
+                    "text": "Код возврата 0 и ещё много лишних слов здесь.",
+                    "missing_facts": [],
+                }
+            )
+        )
+        result = field_writer.write_field(
+            llm,
+            self.field(word_limit=3),
+            "brief",
+            self.extracts(),
+        )
+
+        self.assertFalse(result["accepted"])
+        self.assertTrue(
+            any("limit is 3" in item for item in result["reasons"]),
+            result["reasons"],
+        )
+
+    def test_placeholder_is_rejected(self):
+        llm = OneReplyLLM(
+            json.dumps({"text": "TODO код возврата 0", "missing_facts": []})
+        )
+        result = field_writer.write_field(
+            llm,
+            self.field(),
+            "brief",
+            self.extracts(),
+        )
+
+        self.assertFalse(result["accepted"])
+        self.assertTrue(
+            any("placeholder" in item for item in result["reasons"]),
+            result["reasons"],
+        )
+
+    def test_missing_facts_are_reported_with_accepted_text(self):
+        llm = OneReplyLLM(
+            json.dumps(
+                {
+                    "text": "Код возврата 0.",
+                    "missing_facts": ["дата запуска"],
+                }
+            )
+        )
+        result = field_writer.write_field(
+            llm,
+            self.field(),
+            "brief",
+            self.extracts(),
+        )
+
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["missing_facts"], ["дата запуска"])
+
+    def test_no_model_skips_without_a_call(self):
+        result = field_writer.write_field(
+            None,
+            self.field(),
+            "brief",
+            self.extracts(),
+        )
+
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["status"], "skipped")
+        self.assertTrue(result["reasons"])
+
+    def test_field_without_free_text_skips_the_model(self):
+        class Boom:
+            def generate(self, *args, **kwargs):
+                raise AssertionError("model must not be called")
+
+        field = dict(self.field(), free_text=False)
+        result = field_writer.write_field(
+            Boom(),
+            field,
+            "brief",
+            self.extracts(),
+        )
+
+        self.assertEqual(result["status"], "skipped")
+
+    def test_non_json_reply_is_rejected(self):
+        result = field_writer.write_field(
+            OneReplyLLM("not json"),
+            self.field(),
+            "brief",
+            self.extracts(),
+        )
+
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["status"], "rejected")
+
+
+# ----------------------------------------------------------------------
+# Repair loop limits
+# ----------------------------------------------------------------------
+
+
+class RepairLoopTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.job = self.root / "job"
+        make_methodic(self.job / "inputs" / "methodic.docx")
+        self.recipe = load_recipe("lab_report_from_methodic")
+        self.spec = {
+            "assignment": "inputs/methodic.docx",
+            "output": "output/report.docx",
+            "title": [],
+            "allow_untrusted": False,
+            "db": {},
+            "text_fields": {"conclusion": ""},
+        }
+        self.profile = build_input_profile(self.job)
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def test_repair_is_called_at_most_two_times(self):
+        llm = ScriptedLLM(
+            repair={"status": "fixed", "spec": self.spec, "changed": ["steps"]}
+        )
+        builds = []
+
+        def build_and_check(spec):
+            builds.append(spec)
+            return {"ok": False, "failures": ["layout: wrong margin"]}
+
+        result = run_repair_loop(
+            self.recipe,
+            self.spec,
+            self.job,
+            self.profile,
+            llm,
+            build_and_check,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["repair_rounds"], MAX_REPAIR_ROUNDS)
+        self.assertEqual(llm.count("You repair a spec"), 2)
+        self.assertEqual(len(builds), 3)
+        self.assertIn("layout: wrong margin", result["failures"])
+
+    def test_needs_human_stops_after_one_round(self):
+        llm = ScriptedLLM(
+            repair={"status": "needs_human", "reason": "cannot fix"}
+        )
+
+        def build_and_check(spec):
+            return {"ok": False, "failures": ["metadata: wrong author"]}
+
+        result = run_repair_loop(
+            self.recipe,
+            self.spec,
+            self.job,
+            self.profile,
+            llm,
+            build_and_check,
+        )
+
+        self.assertEqual(result["status"], "needs_human")
+        self.assertEqual(result["reason"], "cannot fix")
+        self.assertEqual(result["repair_rounds"], 1)
+        self.assertEqual(llm.count("You repair a spec"), 1)
+
+    def test_a_fixed_spec_passes_on_the_next_build(self):
+        fixed = dict(self.spec, title=["Исправленный отчёт"])
+        llm = ScriptedLLM(
+            repair={"status": "fixed", "spec": fixed, "changed": ["title"]}
+        )
+        builds = []
+
+        def build_and_check(spec):
+            builds.append(spec)
+            if spec.get("title"):
+                return {"ok": True, "failures": [], "checks": []}
+            return {"ok": False, "failures": ["required_sections: missing"]}
+
+        result = run_repair_loop(
+            self.recipe,
+            self.spec,
+            self.job,
+            self.profile,
+            llm,
+            build_and_check,
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["repair_rounds"], 1)
+        self.assertEqual(result["spec"]["title"], ["Исправленный отчёт"])
+        self.assertEqual(len(builds), 2)
+
+    def test_invalid_repaired_spec_is_rejected_and_not_built(self):
+        bad = {"assignment": "inputs/methodic.docx"}
+        llm = ScriptedLLM(
+            repair={"status": "fixed", "spec": bad, "changed": ["output"]}
+        )
+        builds = []
+
+        def build_and_check(spec):
+            builds.append(spec)
+            return {"ok": False, "failures": ["spec_match: bad"]}
+
+        result = run_repair_loop(
+            self.recipe,
+            self.spec,
+            self.job,
+            self.profile,
+            llm,
+            build_and_check,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["repair_rounds"], 2)
+        self.assertEqual(len(builds), 1)
+        self.assertTrue(result["repair_errors"])
+
+    def test_stopped_build_is_not_repaired(self):
+        llm = ScriptedLLM(
+            repair={"status": "fixed", "spec": self.spec, "changed": []}
+        )
+        builds = []
+
+        def build_and_check(spec):
+            builds.append(spec)
+            return {
+                "ok": False,
+                "stopped": True,
+                "status": "stopped",
+                "error": "No JDK found",
+                "failures": ["No JDK found"],
+            }
+
+        result = run_repair_loop(
+            self.recipe,
+            self.spec,
+            self.job,
+            self.profile,
+            llm,
+            build_and_check,
+        )
+
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(result["repair_rounds"], 0)
+        self.assertEqual(llm.count("You repair a spec"), 0)
+        self.assertEqual(len(builds), 1)
+
+
+# ----------------------------------------------------------------------
+# Spec cache
+# ----------------------------------------------------------------------
+
+
+class SpecCacheTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.job = self.root / "job"
+        make_methodic(self.job / "inputs" / "methodic.docx")
+        self.recipe = load_recipe("lab_report_from_methodic")
+        self.spec = {
+            "assignment": "inputs/methodic.docx",
+            "output": "output/report.docx",
+            "title": [],
+            "allow_untrusted": False,
+            "db": {},
+            "text_fields": {"conclusion": ""},
+        }
+        self.profile = build_input_profile(self.job)
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def test_saved_spec_loads_and_invalidates_on_profile_change(self):
+        save_cached_spec(
+            self.job,
+            self.recipe,
+            self.profile,
+            self.spec,
+            {"conclusion": "Код возврата 0."},
+            [{"field": "conclusion", "status": "ok"}],
+        )
+
+        cached = load_cached_spec(self.job, self.profile)
+
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached["recipe"].name, "lab_report_from_methodic")
+        self.assertEqual(cached["fields"], {"conclusion": "Код возврата 0."})
+        self.assertEqual(
+            cached["spec"]["text_fields"],
+            {"conclusion": "Код возврата 0."},
+        )
+
+        changed = json.loads(json.dumps(self.profile))
+        changed["files"][0]["digest"] = "changed"
+        self.assertIsNone(load_cached_spec(self.job, changed))
+        self.assertIsNone(
+            load_cached_spec(self.job, self.profile, "docx_edit_format")
+        )
+
+    def test_cache_is_ignored_when_prompt_version_changes(self):
+        save_cached_spec(
+            self.job,
+            self.recipe,
+            self.profile,
+            self.spec,
+            {},
+            [],
+        )
+        path = self.job / "recipe-spec-cache.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["prompt_version"]["planner"] = "v2"
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+        self.assertIsNone(load_cached_spec(self.job, self.profile))
+
+    def run_first(self):
+        code = FakeCode()
+        llm = ScriptedLLM()
+
+        with patch(
+            "agent.report_pipeline.build_registry",
+            return_value=FakeRegistry(code),
+        ), patch(
+            "agent.report_pipeline._java_tool",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ):
+            return run_recipe_job(
+                self.job,
+                brief="Сделать отчёт по методичке",
+                llm=llm,
+                allow_untrusted=True,
+            )
+
+    def test_second_run_reuses_cache_without_a_model_call(self):
+        first = self.run_first()
+
+        self.assertTrue(first["ok"], first.get("failures"))
+        self.assertFalse(first["from_cache"])
+        self.assertTrue(Path(first["cache_path"]).is_file())
+
+        class Boom:
+            def generate(self, *args, **kwargs):
+                raise AssertionError("model must not be called on a cache hit")
+
+        with patch(
+            "agent.report_pipeline.build_registry",
+            return_value=FakeRegistry(FakeCode()),
+        ), patch(
+            "agent.report_pipeline._java_tool",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ):
+            second = run_recipe_job(
+                self.job,
+                brief="Сделать отчёт по методичке",
+                llm=Boom(),
+                allow_untrusted=True,
+            )
+
+        self.assertTrue(second["ok"], second.get("failures"))
+        self.assertTrue(second["from_cache"])
+        self.assertEqual(second["model_route"], "cache")
+        self.assertEqual(second["fields"], first["fields"])
+
+    def test_changed_input_invalidates_the_cache(self):
+        first = self.run_first()
+        self.assertTrue(first["ok"])
+
+        make_methodic(
+            self.job / "inputs" / "methodic.docx",
+            extra="2. Запустить программу и показать результат.",
+        )
+        llm = ScriptedLLM()
+
+        with patch(
+            "agent.report_pipeline.build_registry",
+            return_value=FakeRegistry(FakeCode()),
+        ), patch(
+            "agent.report_pipeline._java_tool",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ):
+            second = run_recipe_job(
+                self.job,
+                brief="Сделать отчёт по методичке",
+                llm=llm,
+                allow_untrusted=True,
+            )
+
+        self.assertTrue(second["ok"], second.get("failures"))
+        self.assertFalse(second["from_cache"])
+        self.assertEqual(llm.count("You build the spec"), 1)
+
+
+# ----------------------------------------------------------------------
+# Lab report recipe end to end
+# ----------------------------------------------------------------------
+
+
+class LabReportRecipeTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.job = self.root / "job"
+        self.methodic = self.job / "inputs" / "methodic.docx"
+        make_methodic(self.methodic)
+        self.code = FakeCode()
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def run_job(self, llm, **kwargs):
+        with patch(
+            "agent.report_pipeline.build_registry",
+            return_value=FakeRegistry(self.code),
+        ), patch(
+            "agent.report_pipeline._java_tool",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ):
+            return run_recipe_job(
+                self.job,
+                brief="Сделать отчёт по методичке",
+                llm=llm,
+                allow_untrusted=True,
+                **kwargs,
+            )
+
+    def test_lab_report_builds_and_passes_all_checks(self):
+        llm = ScriptedLLM()
+        result = self.run_job(llm)
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["checked"])
+        self.assertEqual(result["recipe"], "lab_report_from_methodic")
+        self.assertEqual(llm.count("You choose one recipe"), 1)
+        self.assertEqual(llm.count("You build the spec"), 1)
+        self.assertEqual(llm.count("You write one text field"), 1)
+
+        output = Path(result["output"])
+        self.assertTrue(output.is_file())
+        self.assertEqual(output.name, "report.docx")
+
+        check_names = {item["name"] for item in result["checks"]}
+        self.assertEqual(
+            check_names,
+            {
+                "spec_match",
+                "required_sections",
+                "caption_numbering",
+                "metadata",
+                "layout",
+                "evidence",
+            },
+        )
+        self.assertTrue(all(item["ok"] for item in result["checks"]))
+
+        document = Document(output)
+        text = "\n".join(p.text for p in document.paragraphs if p.text.strip())
+        headings = [p.text.strip() for p in document.paragraphs if p.text.strip()]
+
+        for heading in (
+            "1. Задание",
+            "2. Краткая теория",
+            "3. Ход работы",
+            "4. Код и пояснения",
+            "5. Выводы",
+        ):
+            self.assertIn(heading, headings)
+
+        # TOC field and page number field are in the document.
+        self.assertIn('TOC \\o "1-3"', document.element.body.xml)
+        self.assertIn("PAGE", document.sections[0].footer._element.xml)
+
+        # Metadata stamping: author sandseed and Microsoft Office Word.
+        with zipfile.ZipFile(output) as archive:
+            core = archive.read("docProps/core.xml").decode("utf-8")
+            app = archive.read("docProps/app.xml").decode("utf-8")
+            settings = archive.read("word/settings.xml").decode("utf-8")
+
+        self.assertIn("<dc:creator>sandseed</dc:creator>", core)
+        self.assertIn(
+            "<cp:lastModifiedBy>sandseed</cp:lastModifiedBy>", core
+        )
+        self.assertIn(
+            "<Application>Microsoft Office Word</Application>", app
+        )
+        self.assertIn("updateFields", settings)
+
+        # Evidence: real compile exit code and real console line.
+        self.assertIn("код возврата 0", text.lower())
+        self.assertIn("«hi»", text)
+
+        # The field writer's grounded conclusion is in the report.
+        self.assertIn("conclusion", result["fields"])
+        self.assertIn(result["fields"]["conclusion"], text)
+
+        self.assertTrue(Path(result["cache_path"]).is_file())
+
+    def test_field_text_that_drops_evidence_is_rejected(self):
+        llm = ScriptedLLM(
+            field_text="Работа выполнена, программа запущена и проверена."
+        )
+        result = self.run_job(llm)
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        self.assertNotIn("conclusion", result["fields"])
+
+        field = result["field_results"][0]
+        self.assertFalse(field["accepted"])
+        self.assertEqual(field["status"], "rejected")
+        self.assertTrue(
+            any("drops the real compile or console" in item for item in field["reasons"]),
+            field["reasons"],
+        )
+
+        document = Document(result["output"])
+        text = "\n".join(p.text for p in document.paragraphs if p.text.strip())
+
+        self.assertNotIn("Работа выполнена", text)
+        # Deterministic conclusions still keep the real run evidence.
+        self.assertIn("код возврата 0", text.lower())
+        self.assertIn("«hi»", text)
+
+    def test_planner_written_text_field_is_ignored(self):
+        spec = {
+            "assignment": "inputs/methodic.docx",
+            "output": "output/report.docx",
+            "title": [],
+            "allow_untrusted": False,
+            "db": {},
+            "text_fields": {
+                "conclusion": "Этот текст придумал планировщик."
+            },
+        }
+        llm = ScriptedLLM(spec=spec)
+        result = self.run_job(llm)
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        self.assertEqual(result["ignored_text_fields"], ["conclusion"])
+
+        document = Document(result["output"])
+        text = "\n".join(p.text for p in document.paragraphs if p.text.strip())
+
+        self.assertNotIn("придумал планировщик", text)
+        self.assertIn("код возврата 0", result["fields"]["conclusion"])
+
+    def test_invalid_planner_spec_stops_before_work(self):
+        bad = {
+            "assignment": "inputs/methodic.docx",
+            "output": "output/report.docx",
+            "invented_field": True,
+        }
+
+        with patch(
+            "agent.report_pipeline.do_work",
+            side_effect=AssertionError("work must not run"),
+        ):
+            result = self.run_job(ScriptedLLM(spec=bad))
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "invalid_spec")
+        self.assertIn("invented_field", result["error"])
+
+    def test_escaping_path_is_rejected_before_work(self):
+        spec = {
+            "assignment": "inputs/../../secret.docx",
+            "output": "output/report.docx",
+            "title": [],
+            "allow_untrusted": False,
+            "db": {},
+            "text_fields": {"conclusion": ""},
+        }
+
+        with patch(
+            "agent.report_pipeline.do_work",
+            side_effect=AssertionError("work must not run"),
+        ):
+            result = self.run_job(ScriptedLLM(spec=spec))
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "invalid_spec")
+        self.assertIn("leaves the job folder", result["error"])
+
+    def test_output_outside_output_folder_is_rejected(self):
+        spec = {
+            "assignment": "inputs/methodic.docx",
+            "output": "inputs/report.docx",
+            "title": [],
+            "allow_untrusted": False,
+            "db": {},
+            "text_fields": {"conclusion": ""},
+        }
+        result = self.run_job(ScriptedLLM(spec=spec))
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "invalid_spec")
+
+    def test_missing_required_input_has_clear_status(self):
+        (self.job / "inputs" / "methodic.docx").unlink()
+        result = run_recipe_job(
+            self.job,
+            brief="Сделать отчёт по методичке",
+            recipe="lab_report_from_methodic",
+            use_ai=False,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "missing_inputs")
+        self.assertIn("methodic", result["error"])
+
+    def test_unconfirmed_code_stops_with_a_clear_error(self):
+        with patch.dict(os.environ, {"OFFICE_AGENT_ALLOW_UNTRUSTED": ""}):
+            with patch(
+                "agent.report_pipeline.build_registry",
+                return_value=FakeRegistry(self.code),
+            ), patch(
+                "agent.report_pipeline._java_tool",
+                side_effect=lambda name: f"/usr/bin/{name}",
+            ):
+                result = run_recipe_job(
+                    self.job,
+                    brief="Сделать отчёт по методичке",
+                    llm=ScriptedLLM(),
+                    allow_untrusted=False,
+                )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "stopped")
+        self.assertIn("--allow-code", result["error"])
+        self.assertFalse((self.job / "output" / "report.docx").exists())
+
+    def test_offline_run_builds_report_without_any_model(self):
+        with patch(
+            "agent.report_pipeline.build_registry",
+            return_value=FakeRegistry(self.code),
+        ), patch(
+            "agent.report_pipeline._java_tool",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ):
+            result = run_recipe_job(
+                self.job,
+                brief="Сделать отчёт по методичке",
+                use_ai=False,
+                allow_untrusted=True,
+            )
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["model_route"], "off")
+        self.assertEqual(result["recipe"], "lab_report_from_methodic")
+        self.assertEqual(result["field_results"][0]["status"], "skipped")
+        self.assertIn("no model", result["field_results"][0]["reasons"][0])
+
+        document = Document(result["output"])
+        text = "\n".join(p.text for p in document.paragraphs if p.text.strip())
+        self.assertIn("код возврата 0", text.lower())
+
+    def test_repair_prompt_is_used_when_a_check_fails(self):
+        llm = ScriptedLLM(
+            repair=lambda messages: json.dumps(
+                {
+                    "status": "fixed",
+                    "spec": json.loads(
+                        messages[1]["content"]
+                        .split("Spec:\n", 1)[1]
+                        .split("\n\nFailed checks:", 1)[0]
+                    ),
+                    "changed": [],
+                }
+            )
+        )
+        original = report_engine.check_document
+        calls = {"count": 0}
+
+        def flaky_check(*args, **kwargs):
+            calls["count"] += 1
+            result = original(*args, **kwargs)
+            if calls["count"] == 1:
+                return {
+                    "ok": False,
+                    "checks": [
+                        {"name": "layout", "ok": False, "messages": ["test"]}
+                    ],
+                    "failures": ["layout: test failure"],
+                }
+            return result
+
+        with patch(
+            "agent.report_pipeline.build_registry",
+            return_value=FakeRegistry(self.code),
+        ), patch(
+            "agent.report_pipeline._java_tool",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ), patch(
+            "agent.recipe_pipeline.report_engine.check_document",
+            side_effect=flaky_check,
+        ):
+            result = run_recipe_job(
+                self.job,
+                brief="Сделать отчёт по методичке",
+                llm=llm,
+                allow_untrusted=True,
+            )
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        self.assertEqual(result["repair_rounds"], 1)
+        self.assertEqual(llm.count("You repair a spec"), 1)
+
+
+# ----------------------------------------------------------------------
+# Tool recipes and metadata stamping
+# ----------------------------------------------------------------------
+
+
+class ToolRecipeTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.job = self.root / "job"
+        (self.job / "inputs").mkdir(parents=True)
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def test_docx_edit_recipe_edits_a_copy_and_stamps_metadata(self):
+        source = self.job / "inputs" / "doc.docx"
+        document = Document()
+        document.add_paragraph("Привет, {{name}}!")
+        document.save(source)
+
+        spec = {
+            "source": "inputs/doc.docx",
+            "output": "output/edited.docx",
+            "steps": [
+                {
+                    "id": "edit",
+                    "tool": "word",
+                    "action": "replace_text",
+                    "arguments": {
+                        "path": "output/edited.docx",
+                        "replacements": {"{{name}}": "Иван"},
+                    },
+                }
+            ],
+            "text_fields": {"summary": ""},
+        }
+        llm = ScriptedLLM(
+            recipe="docx_edit_format",
+            spec=spec,
+            field_text="Имя заменено на Иван.",
+        )
+        result = run_recipe_job(
+            self.job,
+            brief="Заменить имя в документе",
+            recipe="docx_edit_format",
+            llm=llm,
+        )
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        self.assertTrue(result["checked"])
+        self.assertEqual(result["recipe"], "docx_edit_format")
+
+        output = Path(result["output"])
+        self.assertTrue(output.is_file())
+
+        edited = "\n".join(
+            p.text for p in Document(output).paragraphs if p.text.strip()
+        )
+        original = "\n".join(
+            p.text for p in Document(source).paragraphs if p.text.strip()
+        )
+
+        self.assertEqual(edited, "Привет, Иван!")
+        self.assertEqual(original, "Привет, {{name}}!")
+
+        metadata = report_engine.read_office_metadata(output)
+        self.assertEqual(metadata["author"], "sandseed")
+        self.assertEqual(metadata["application"], "Microsoft Office Word")
+        self.assertEqual(result["fields"]["summary"], "Имя заменено на Иван.")
+
+    def test_unsafe_step_path_cannot_modify_inputs(self):
+        source = self.job / "inputs" / "doc.docx"
+        document = Document()
+        document.add_paragraph("{{name}}")
+        document.save(source)
+
+        spec = {
+            "source": "inputs/doc.docx",
+            "output": "output/edited.docx",
+            "steps": [
+                {
+                    "id": "edit",
+                    "tool": "word",
+                    "action": "replace_text",
+                    "arguments": {
+                        "path": "inputs/doc.docx",
+                        "replacements": {"{{name}}": "X"},
+                    },
+                }
+            ],
+            "text_fields": {"summary": ""},
+        }
+
+        recipe = load_recipe("docx_edit_format")
+
+        with self.assertRaises(RecipeError):
+            validate_spec_paths(recipe, spec, self.job)
+
+        self.assertIn(
+            "{{name}}",
+            Document(source).paragraphs[0].text,
+        )
+
+    def test_xlsx_data_recipe_builds_workbook_and_stamps_metadata(self):
+        source = self.job / "inputs" / "sales.xlsx"
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Sales"
+        sheet.append(["Region", "Revenue"])
+        sheet.append(["North", 100])
+        sheet.append(["South", 50])
+        workbook.save(source)
+
+        spec = {
+            "source": "inputs/sales.xlsx",
+            "output": "output/summary.xlsx",
+            "steps": [
+                {
+                    "id": "read",
+                    "tool": "excel",
+                    "action": "read_table",
+                    "arguments": {"path": "inputs/sales.xlsx", "sheet": "Sales"},
+                },
+                {
+                    "id": "totals",
+                    "tool": "table",
+                    "action": "aggregate",
+                    "arguments": {
+                        "headers": "$read.headers",
+                        "rows": "$read.rows",
+                        "column": "Revenue",
+                        "op": "sum",
+                        "group_by": "Region",
+                    },
+                },
+                {
+                    "id": "write",
+                    "tool": "excel",
+                    "action": "create_workbook",
+                    "arguments": {
+                        "output_path": "output/summary.xlsx",
+                        "sheets": [
+                            {
+                                "name": "Summary",
+                                "headers": "$totals.headers",
+                                "rows": "$totals.rows",
+                            }
+                        ],
+                    },
+                },
+            ],
+            "text_fields": {"summary": ""},
+        }
+        llm = ScriptedLLM(
+            recipe="xlsx_data_task",
+            spec=spec,
+            field_text="Сумма по региону North: 100.",
+        )
+        result = run_recipe_job(
+            self.job,
+            brief="Сумма выручки по регионам",
+            recipe="xlsx_data_task",
+            llm=llm,
+        )
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        self.assertEqual(result["recipe"], "xlsx_data_task")
+
+        output = Path(result["output"])
+        self.assertTrue(output.is_file())
+
+        metadata = report_engine.read_office_metadata(output)
+        self.assertEqual(metadata["author"], "sandseed")
+        self.assertEqual(
+            metadata["last_modified_by"], "sandseed"
+        )
+        self.assertEqual(metadata["application"], "Microsoft Office Excel")
+        self.assertEqual(result["fields"]["summary"], "Сумма по региону North: 100.")
+
+    def test_offline_picker_matches_a_methodic(self):
+        make_methodic(self.job / "inputs" / "methodic.docx")
+        profile = build_input_profile(self.job)
+        picked = pick_recipe_offline(
+            load_recipes(),
+            profile,
+            "Сделать отчёт по методичке",
+        )
+
+        self.assertEqual(picked["recipe"], "lab_report_from_methodic")
+
+    def test_cli_recipe_command_reports_status(self):
+        buffer = io.StringIO()
+        fake = {
+            "ok": True,
+            "status": "ok",
+            "recipe": "lab_report_from_methodic",
+            "output": str(self.job / "output" / "report.docx"),
+            "fields": {"conclusion": "Код возврата 0."},
+            "missing_facts": [],
+            "from_cache": True,
+            "failures": [],
+        }
+
+        with patch(
+            "agent.recipe_pipeline.run_recipe_job",
+            return_value=fake,
+        ), redirect_stdout(buffer):
+            code = main(["recipe", str(self.job), "--no-ai"])
+
+        text = buffer.getvalue()
+
+        self.assertEqual(code, 0)
+        self.assertIn("Status: ok", text)
+        self.assertIn("lab_report_from_methodic", text)
+        self.assertIn("reused from the job cache", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
