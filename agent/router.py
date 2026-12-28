@@ -26,6 +26,8 @@ OLLAMA_DEFAULT_URL = "http://localhost:11434/v1"
 OLLAMA_PROBE_TIMEOUT = 0.25
 OLLAMA_TAGS_TIMEOUT = 1.5
 OLLAMA_SMALL_VISION_CHOICE = "qwen3-vl:2b"
+DEFAULT_OLLAMA_TIMEOUT = 420
+OLLAMA_TIMEOUT_ENV = "OLLAMA_TIMEOUT"
 
 FREE_NAMES = {"bundled", "ollama", "gemini", "openrouter-free", "chatbot"}
 
@@ -107,6 +109,28 @@ def _flag(value: str | None) -> bool:
         "yes",
         "on",
     }
+
+
+def resolve_ollama_timeout(env: Mapping[str, str] | None = None) -> int:
+    """Read timeout for one local Ollama reply, from env or default.
+
+    A CPU-only PC can take a few minutes for one vision reply, so the
+    default is larger than the cloud timeout.
+    """
+
+    values = _env(env)
+    raw = str(values.get(OLLAMA_TIMEOUT_ENV) or "").strip()
+
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = 0
+
+        if value > 0:
+            return int(value)
+
+    return DEFAULT_OLLAMA_TIMEOUT
 
 
 def _is_loopback(url: str) -> bool:
@@ -733,7 +757,7 @@ def create_vision_llm(
             base_url=base_url,
             api_key="",
             model=model,
-            timeout=180,
+            timeout=resolve_ollama_timeout(values),
             max_attempts=1,
             think=False,
         )

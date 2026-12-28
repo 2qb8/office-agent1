@@ -27,10 +27,21 @@ from agent.mcp_stdio import MCPServerNotFound, MCPError, MCPStdioClient
 from run import main
 
 
-def make_jpeg() -> str:
+def make_jpeg(width: int = 32, height: int = 20) -> str:
     buffer = io.BytesIO()
-    Image.new("RGB", (32, 20), (200, 30, 30)).save(buffer, format="JPEG")
+    Image.new("RGB", (width, height), (200, 30, 30)).save(
+        buffer,
+        format="JPEG",
+    )
     return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def decode_image_size(content: list) -> tuple[int, int]:
+    url = content[1]["image_url"]["url"]
+    raw = base64.b64decode(url.split(",", 1)[1])
+
+    with Image.open(io.BytesIO(raw)) as image:
+        return image.size
 
 
 FAKE_SERVER = r'''
@@ -866,6 +877,22 @@ class VisionRouterTests(unittest.TestCase):
         self.assertEqual(client.api_key, "")
         self.assertIn("11434", client.base_url)
         self.assertIs(client.think, False)
+        self.assertEqual(client.timeout, 420)
+
+        slower = router.create_vision_llm(route, {"OLLAMA_TIMEOUT": "600"})
+
+        self.assertEqual(slower.timeout, 600)
+
+        cloud_route = router.select_vision_route(
+            {"LLM_PROVIDER": "gemini", "LLM_API_KEY": "key"},
+            probe_ollama=lambda url: False,
+        )
+        cloud = router.create_vision_llm(
+            cloud_route,
+            {"LLM_PROVIDER": "gemini", "LLM_API_KEY": "key"},
+        )
+
+        self.assertEqual(cloud.timeout, 180)
 
         explicit = {
             "LLM_MODEL": "qwen2.5-vl:7b",
@@ -1175,6 +1202,148 @@ class DeskAgentTests(FakeServerCase):
 
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(llm.options[0]["max_tokens"], 500)
+
+    def test_local_ollama_uses_schema_small_image_and_small_token_cap(self):
+        self.image = make_jpeg(1200, 800)
+        llm = ScriptedVisionLLM(
+            '{"action":"done","summary":"ok"}',
+            provider="ollama",
+            model="qwen3-vl:2b",
+            route="ollama",
+        )
+        result = run_desk_task(
+            self.job,
+            "Finish the task",
+            bridge=self.bridge(),
+            llm=llm,
+            env={},
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(llm.options[0]["max_tokens"], 250)
+        self.assertEqual(
+            llm.options[0]["json_schema"],
+            desk_agent.ACTION_JSON_SCHEMA,
+        )
+        self.assertIn("click", llm.options[0]["json_schema"]["properties"]["action"]["enum"])
+        self.assertIn("no reasoning", llm.calls[0][0]["content"].lower())
+
+        width, height = decode_image_size(llm.calls[0][1]["content"])
+
+        self.assertLessEqual(width, 640)
+        self.assertLessEqual(height, 360)
+        self.assertEqual((width, height), (540, 360))
+
+    def test_cloud_action_keeps_large_image_and_plain_text_parse(self):
+        self.image = make_jpeg(1200, 800)
+        llm = ScriptedVisionLLM('{"action":"done","summary":"ok"}')
+        result = run_desk_task(
+            self.job,
+            "Finish the task",
+            bridge=self.bridge(),
+            llm=llm,
+            env={},
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(llm.options[0]["max_tokens"], 900)
+        self.assertNotIn("json_schema", llm.options[0])
+
+        width, height = decode_image_size(llm.calls[0][1]["content"])
+
+        self.assertLessEqual(width, 1024)
+        self.assertLessEqual(height, 576)
+        self.assertGreater(width, 640)
+
+    def test_image_size_is_configurable_for_local_models(self):
+        self.image = make_jpeg(1200, 800)
+        llm = ScriptedVisionLLM(
+            '{"action":"done"}',
+            provider="ollama",
+            model="qwen3-vl:2b",
+            route="ollama",
+        )
+        result = run_desk_task(
+            self.job,
+            "Done",
+            bridge=self.bridge(),
+            llm=llm,
+            env={"DESK_IMAGE_SIZE": "320x180", "DESK_MAX_TOKENS": "300"},
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(llm.options[0]["max_tokens"], 300)
+
+        width, height = decode_image_size(llm.calls[0][1]["content"])
+
+        self.assertLessEqual(width, 320)
+        self.assertLessEqual(height, 180)
+
+    def test_failed_attempt_is_logged_in_report_json(self):
+        llm = ScriptedVisionLLM(
+            [
+                "I think I should click the button.",
+                '{"action":"done","summary":"ok"}',
+            ],
+            provider="ollama",
+            model="qwen3-vl:2b",
+            route="ollama",
+        )
+        result = run_desk_task(
+            self.job,
+            "Click the button",
+            bridge=self.bridge(),
+            llm=llm,
+            env={},
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+
+        report = json.loads(
+            (self.job / "report.json").read_text(encoding="utf-8")
+        )
+        calls = report["model_calls"]
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["model"], "qwen3-vl:2b")
+        self.assertIn("I think I should click the button.", calls[0]["raw_reply"])
+        self.assertIn("not valid JSON", calls[0]["error"])
+        self.assertIsInstance(calls[0]["duration_seconds"], (int, float))
+        self.assertGreaterEqual(calls[0]["prompt_tokens"], 1)
+        self.assertEqual(calls[1]["error"], "")
+        self.assertIn('"action":"done"', calls[1]["raw_reply"])
+
+        # A model exception is logged too, with the error and no reply.
+        llm = ScriptedVisionLLM(
+            [
+                self._raise_timeout,
+                '{"action":"done","summary":"ok"}',
+            ],
+            provider="ollama",
+            model="qwen3-vl:2b",
+            route="ollama",
+        )
+        result = run_desk_task(
+            self.job,
+            "Done",
+            bridge=self.bridge(),
+            llm=llm,
+            env={},
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        report = json.loads(
+            (self.job / "report.json").read_text(encoding="utf-8")
+        )
+        failed = report["model_calls"][0]
+
+        self.assertIn("read timed out", failed["error"])
+        self.assertEqual(failed["raw_reply"], "")
+        self.assertIsInstance(failed["duration_seconds"], (int, float))
+
+    @staticmethod
+    def _raise_timeout(prompt):
+        raise RuntimeError("read timed out")
 
     def test_unparsable_reply_fails_with_the_raw_reply(self):
         llm = ScriptedVisionLLM("I think I should click the button.")

@@ -96,6 +96,9 @@ class OpenAICompatibleLLM(LLM):
         # Ollama thinking models accept ``think: false``. Servers that do
         # not know the field are asked again without it.
         self.think = think
+        # Set when the server refuses ``json_schema`` with HTTP 400, so
+        # later calls fall back to plain text instead of asking again.
+        self.json_schema_disabled = False
 
         self.fallback_models = fallback_models or []
 
@@ -116,6 +119,7 @@ class OpenAICompatibleLLM(LLM):
         prompt: str | list[dict[str, str]],
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> str:
         """
         Accept either a plain prompt string or a chat message list.
@@ -140,6 +144,7 @@ class OpenAICompatibleLLM(LLM):
 
         self.last_usage = None
         self.last_model = None
+        schema = None if self.json_schema_disabled else json_schema
 
         errors: list[str] = []
         failures: list[LLMError] = []
@@ -152,9 +157,22 @@ class OpenAICompatibleLLM(LLM):
                         messages=messages,
                         temperature=temperature,
                         max_tokens=max_tokens,
+                        json_schema=schema,
                     )
 
                 except LLMError as exc:
+                    # A server that refuses a JSON schema gets one retry
+                    # without it; the prompt parse still works there.
+                    if schema is not None and exc.status == 400:
+                        print(
+                            f"LLM {model}: the server refused the JSON schema "
+                            f"({exc.detail[:120]}); continuing without it"
+                        )
+
+                        self.json_schema_disabled = True
+                        schema = None
+                        continue
+
                     # A server too old to know ``response_format`` refuses
                     # the request outright. The prompt and the validator
                     # still work there, so ask again without the schema.
@@ -198,6 +216,7 @@ class OpenAICompatibleLLM(LLM):
         messages: list[dict[str, str]],
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> str:
 
         url = f"{self.base_url}/chat/completions"
@@ -219,7 +238,16 @@ class OpenAICompatibleLLM(LLM):
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
-        if self.response_format is not None:
+        if json_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "desk_action",
+                    "schema": json_schema,
+                    "strict": True,
+                },
+            }
+        elif self.response_format is not None:
             payload["response_format"] = self.response_format
 
         if self.think is not None:

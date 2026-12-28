@@ -134,6 +134,42 @@ class LlmClientTests(unittest.TestCase):
         self.assertNotIn("response_format", retried)
         self.assertIsNone(client.response_format)
 
+    def test_json_schema_is_sent_and_dropped_after_a_refusal(self):
+        schema = {
+            "type": "object",
+            "properties": {"action": {"type": "string"}},
+            "required": ["action"],
+        }
+        client = self.client(think=False)
+
+        refusal = FakeResponse(400, text="response_format is not supported")
+        accepted = FakeResponse(200, completion('{"action":"done"}'))
+
+        with mock.patch(
+            "agent.llm.requests.post",
+            side_effect=[refusal, accepted],
+        ) as post:
+            reply = client.generate("Hello", max_tokens=250, json_schema=schema)
+
+        self.assertEqual(reply, '{"action":"done"}')
+        self.assertEqual(post.call_count, 2)
+
+        first = post.call_args_list[0].kwargs["json"]
+        retried = post.call_args_list[1].kwargs["json"]
+
+        self.assertEqual(
+            first["response_format"]["type"],
+            "json_schema",
+        )
+        self.assertEqual(
+            first["response_format"]["json_schema"]["schema"],
+            schema,
+        )
+        self.assertIs(first["think"], False)
+        self.assertEqual(first["max_tokens"], 250)
+        self.assertNotIn("response_format", retried)
+        self.assertIs(client.json_schema_disabled, True)
+
     def test_think_false_is_sent_and_dropped_after_a_refusal(self):
         client = self.client(think=False)
 

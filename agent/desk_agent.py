@@ -45,11 +45,16 @@ from agent.deskdive import DeskDiveBridge, DeskDiveError
 
 DEFAULT_MAX_STEPS = 12
 DEFAULT_ACTION_MAX_TOKENS = 900
+DEFAULT_LOCAL_ACTION_MAX_TOKENS = 250
 MAX_TOKENS_ENV = "DESK_MAX_TOKENS"
 OBSERVE_MAX_SIZE = (1024, 640)
-MAX_IMAGE_WIDTH = 1024
+CLOUD_IMAGE_MAX_SIZE = (1024, 576)
+LOCAL_IMAGE_MAX_SIZE = (640, 360)
+IMAGE_SIZE_ENV = "DESK_IMAGE_SIZE"
+CLOUD_IMAGE_SIZE_ENV = "DESK_CLOUD_IMAGE_SIZE"
+MAX_IMAGE_WIDTH = CLOUD_IMAGE_MAX_SIZE[0]
+MAX_IMAGE_HEIGHT = CLOUD_IMAGE_MAX_SIZE[1]
 MAX_IMAGE_QUALITY = 70
-STOP_FILES = ("STOP", "stop.flag", "DESK_STOP")
 ALLOWED_ACTIONS = (
     "click",
     "type",
@@ -59,6 +64,33 @@ ALLOWED_ACTIONS = (
     "done",
     "ask",
 )
+
+# JSON schema for one action object, sent to local Ollama models as
+# structured output so the reply cannot be prose.
+ACTION_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {
+            "type": "string",
+            "enum": list(ALLOWED_ACTIONS),
+        },
+        "x": {"type": "number"},
+        "y": {"type": "number"},
+        "element": {"type": "string"},
+        "button": {"type": "string", "enum": ["left", "right", "middle"]},
+        "count": {"type": "integer"},
+        "text": {"type": "string"},
+        "keys": {"type": "array", "items": {"type": "string"}},
+        "delta": {"type": "integer"},
+        "seconds": {"type": "number"},
+        "amount": {"type": "integer"},
+        "summary": {"type": "string"},
+        "question": {"type": "string"},
+    },
+    "required": ["action"],
+    "additionalProperties": False,
+}
+STOP_FILES = ("STOP", "stop.flag", "DESK_STOP")
 
 STATUS_BY_KIND = {
     "missing": "deskdive_missing",
@@ -122,8 +154,15 @@ def _number(value: Any, name: str, *, low: float, high: float) -> float:
 def resolve_action_max_tokens(
     env: Mapping[str, str] | None = None,
     override: int | None = None,
+    *,
+    local: bool = False,
 ) -> int:
-    """Output limit for one action reply, from setting, env or default."""
+    """Output limit for one action reply, from setting, env or default.
+
+    A local vision model gets a small limit by default, because one JSON
+    action is short and CPU output is slow. Cloud models keep the larger
+    default.
+    """
 
     if override is not None:
         try:
@@ -146,7 +185,43 @@ def resolve_action_max_tokens(
         if value > 0:
             return value
 
-    return DEFAULT_ACTION_MAX_TOKENS
+    return (
+        DEFAULT_LOCAL_ACTION_MAX_TOKENS
+        if local
+        else DEFAULT_ACTION_MAX_TOKENS
+    )
+
+
+def _size_from_text(text: str) -> tuple[int, int] | None:
+    match = re.match(r"^\s*(\d+)\s*[xX*]\s*(\d+)\s*$", str(text or ""))
+
+    if not match:
+        return None
+
+    width = int(match.group(1))
+    height = int(match.group(2))
+
+    if width <= 0 or height <= 0:
+        return None
+
+    return width, height
+
+
+def resolve_image_max_size(
+    env: Mapping[str, str] | None = None,
+    *,
+    local: bool = True,
+) -> tuple[int, int]:
+    """Largest screenshot size sent to the model, from env or default."""
+
+    values = os.environ if env is None else env
+    name = IMAGE_SIZE_ENV if local else CLOUD_IMAGE_SIZE_ENV
+    parsed = _size_from_text(values.get(name) or "")
+
+    if parsed is not None:
+        return parsed
+
+    return LOCAL_IMAGE_MAX_SIZE if local else CLOUD_IMAGE_MAX_SIZE
 
 
 def _last_json_object(text: str) -> dict[str, Any] | None:
@@ -500,9 +575,10 @@ def prepare_image(
     mime_type: str = "image/jpeg",
     *,
     max_width: int = MAX_IMAGE_WIDTH,
+    max_height: int | None = MAX_IMAGE_HEIGHT,
     quality: int = MAX_IMAGE_QUALITY,
 ) -> tuple[bytes, str]:
-    """Decode a screenshot and downscale it for the vision model."""
+    """Decode a screenshot and downscale it to fit the size limit."""
 
     if not image_base64:
         return b"", ""
@@ -519,12 +595,23 @@ def prepare_image(
         from PIL import Image
 
         image = Image.open(io.BytesIO(raw))
+        width_ratio = (
+            max_width / float(image.width)
+            if image.width > max_width
+            else 1.0
+        )
+        height_ratio = (
+            max_height / float(image.height)
+            if max_height and image.height > max_height
+            else 1.0
+        )
+        ratio = min(width_ratio, height_ratio)
 
-        if image.width > max_width:
-            ratio = max_width / float(image.width)
+        if ratio < 1.0:
+            new_width = max(1, int(round(image.width * ratio)))
             new_height = max(1, int(round(image.height * ratio)))
             resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
-            image = image.resize((max_width, new_height), resample)
+            image = image.resize((new_width, new_height), resample)
 
         if image.mode not in ("RGB", "L"):
             image = image.convert("RGB")
@@ -622,7 +709,7 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
         duration_text = (
             f"{duration:.2f}s" if isinstance(duration, (int, float)) else "unknown"
         )
-        lines.append(
+        line = (
             f"Model call {index}: route={call.get('route')} "
             f"provider={call.get('provider')} model={call.get('model')} "
             f"prompt_tokens={call.get('prompt_tokens')} "
@@ -630,6 +717,11 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             f"tokens={tokens_note} cost={cost_text} "
             f"duration={duration_text} note={call.get('note')}"
         )
+
+        if call.get("error"):
+            line += f" error={str(call.get('error'))[:300]}"
+
+        lines.append(line)
 
     for item in payload.get("history") or []:
         action = item.get("action") or {}
@@ -709,7 +801,6 @@ def run_desk_task(
 
     goal_text = " ".join(str(goal or "").split())
     limit = max(1, int(max_steps))
-    action_tokens = resolve_action_max_tokens(env, max_tokens)
     tracker = cost.CostTracker()
     payload: dict[str, Any] = {
         "ok": False,
@@ -775,6 +866,15 @@ def run_desk_task(
         )
         model = str(getattr(client, "model", None) or "")
 
+    local_model = route_name == "ollama" or provider == "ollama"
+    action_tokens = resolve_action_max_tokens(
+        env,
+        max_tokens,
+        local=local_model,
+    )
+    image_max_size = resolve_image_max_size(env, local=local_model)
+    action_schema = ACTION_JSON_SCHEMA if local_model else None
+
     payload["model_route"] = route_name
     tracked = cost.TrackingLLM(
         client,
@@ -834,6 +934,8 @@ def run_desk_task(
             image_bytes, mime_type = prepare_image(
                 image_b64,
                 str(observation.get("mime_type") or "image/jpeg"),
+                max_width=image_max_size[0],
+                max_height=image_max_size[1],
             )
             user_text = _user_message(
                 goal_text,
@@ -877,6 +979,7 @@ def run_desk_task(
                         messages,
                         temperature=0.0,
                         max_tokens=call_limit,
+                        json_schema=action_schema,
                     )
                 except Exception as exc:
                     model_error = exc
@@ -897,6 +1000,10 @@ def run_desk_task(
                     action_error = exc
                     action = None
 
+                    # Keep the failed call in report.json with its reason.
+                    if tracker.calls:
+                        tracker.calls[-1]["error"] = str(exc)
+
                     if attempt == 0:
                         call_limit *= 2
                         continue
@@ -909,7 +1016,7 @@ def run_desk_task(
             if model_error is not None:
                 status = "model_error"
                 raw_note = (
-                    f"; raw reply: {str(reply)[:500]!r}"
+                    f"; raw reply: {str(reply)[:2000]!r}"
                     if str(reply or "").strip()
                     else "; raw reply: (empty)"
                 )
@@ -918,13 +1025,13 @@ def run_desk_task(
 
             if action is None:
                 status = "invalid_action"
-                raw_reply = str(reply or "")[:500]
+                raw_reply = str(reply or "")[:2000]
                 error = f"{action_error}; raw reply: {raw_reply!r}"
                 history.append(
                     {
                         "step": step,
                         "action": {"action": "invalid"},
-                        "reply": raw_reply[:400],
+                        "reply": raw_reply,
                         "ok": False,
                         "error": str(action_error),
                     }

@@ -140,6 +140,8 @@ class CostTracker:
         completion_tokens: int,
         tokens_estimated: bool,
         duration_seconds: float | None = None,
+        raw_reply: str = "",
+        error: str = "",
     ) -> dict[str, Any]:
         route = str(route or "unknown")
         provider = str(provider or default_provider(route) or "custom")
@@ -166,6 +168,8 @@ class CostTracker:
                 if duration_seconds is not None
                 else None
             ),
+            "raw_reply": str(raw_reply or "")[:2000],
+            "error": str(error or "")[:2000],
             "free": False,
             "cost_usd": None,
             "cost_estimated": True,
@@ -361,6 +365,7 @@ class TrackingLLM:
         prompt: Any,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> str:
         try:
             setattr(self.inner, "last_usage", None)
@@ -368,28 +373,39 @@ class TrackingLLM:
             pass
 
         started = time.monotonic()
+        kwargs: dict[str, Any] = {
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
 
-        reply = self.inner.generate(
-            prompt,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
+        if json_schema is not None:
+            kwargs["json_schema"] = json_schema
+
+        try:
+            reply = self.inner.generate(prompt, **kwargs)
+        except Exception as exc:
+            # A failed call still leaves a record: duration, estimated
+            # prompt tokens, the error and any raw reply it carried.
+            duration = time.monotonic() - started
+            prompt_text = _prompt_text(prompt)
+            model, provider, route = self._identity()
+            raw = str(getattr(exc, "raw_reply", "") or "")
+            self.tracker.record(
+                route=route,
+                provider=provider,
+                model=model,
+                prompt_tokens=estimate_tokens(prompt_text),
+                completion_tokens=estimate_tokens(raw),
+                tokens_estimated=True,
+                duration_seconds=duration,
+                raw_reply=raw,
+                error=str(exc),
+            )
+            raise
 
         duration = time.monotonic() - started
-
+        model, provider, route = self._identity()
         usage = getattr(self.inner, "last_usage", None)
-        model = str(
-            getattr(self.inner, "last_model", None)
-            or getattr(self.inner, "model", None)
-            or self.model
-            or "unknown"
-        )
-        provider = str(
-            getattr(self.inner, "provider", None)
-            or self.provider
-            or "custom"
-        )
-        route = str(getattr(self.inner, "route", None) or self.route)
 
         prompt_text = _prompt_text(prompt)
         completion_text = str(reply or "")
@@ -419,6 +435,22 @@ class TrackingLLM:
             completion_tokens=completion_tokens,
             tokens_estimated=tokens_estimated,
             duration_seconds=duration,
+            raw_reply=completion_text,
         )
 
         return reply
+
+    def _identity(self) -> tuple[str, str, str]:
+        model = str(
+            getattr(self.inner, "last_model", None)
+            or getattr(self.inner, "model", None)
+            or self.model
+            or "unknown"
+        )
+        provider = str(
+            getattr(self.inner, "provider", None)
+            or self.provider
+            or "custom"
+        )
+        route = str(getattr(self.inner, "route", None) or self.route)
+        return model, provider, route
