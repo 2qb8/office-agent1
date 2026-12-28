@@ -187,7 +187,9 @@ def deskdive_exists(
 # ----------------------------------------------------------------------
 
 
-def _state_name(data: Any) -> str:
+def _raw_state(data: Any) -> str:
+    """The state string exactly as DeskDive sent it."""
+
     if not isinstance(data, dict):
         return ""
 
@@ -195,15 +197,48 @@ def _state_name(data: Any) -> str:
         value = data.get(key)
 
         if isinstance(value, str) and value.strip():
-            return value.strip().lower()
+            return value.strip()
 
         if isinstance(value, dict):
-            inner = _state_name(value)
+            inner = _raw_state(value)
 
             if inner:
                 return inner
 
-    if data.get("review") or data.get("review_id"):
+    return ""
+
+
+def _raw_review_id(data: Any) -> Any:
+    """The review_id exactly as DeskDive sent it, or None."""
+
+    if not isinstance(data, dict):
+        return None
+
+    value = data.get("review_id")
+
+    if value not in (None, ""):
+        return value
+
+    review = data.get("review")
+
+    if isinstance(review, dict):
+        inner = review.get("id", review.get("review_id"))
+
+        if inner not in (None, ""):
+            return inner
+    elif review not in (None, "", True):
+        return review
+
+    return None
+
+
+def _state_name(data: Any) -> str:
+    raw = _raw_state(data)
+
+    if raw:
+        return raw.lower()
+
+    if _raw_review_id(data) is not None:
         return "reviewing"
 
     return ""
@@ -213,7 +248,7 @@ def _has_review(data: Any) -> bool:
     if not isinstance(data, dict):
         return False
 
-    if data.get("review") or data.get("review_id"):
+    if _raw_review_id(data) is not None:
         return True
 
     state = _state_name(data)
@@ -221,28 +256,59 @@ def _has_review(data: Any) -> bool:
     return state in NOT_APPROVED_STATES
 
 
+def _state_detail(raw_state: str, review_id: Any) -> str:
+    shown_review = "null" if review_id is None else str(review_id)
+
+    return f"state: {raw_state or '(missing)'}, review_id: {shown_review}"
+
+
 def approval_problem(data: Any) -> str | None:
-    """A clear message when DeskDive is waiting for local approval."""
+    """A clear message when DeskDive is stopped, reviewing or unknown."""
 
-    state = _state_name(data)
+    raw_state = _raw_state(data)
+    state = raw_state.lower()
+    review_id = _raw_review_id(data)
+    detail = _state_detail(raw_state, review_id)
 
-    if _has_review(data):
+    if _has_review(data) or state in NOT_APPROVED_STATES:
         return (
             "DeskDive is not approved for this step "
-            f"(state: {state or 'review'}). "
+            f"({detail}). "
             "Confirm the action on the desktop overlay (or press Resume), "
             "then run again. DeskDive confirm mode stays on; Office Agent "
             "cannot approve it."
         )
 
+    if state in READY_STATES:
+        return None
+
     if state in STOPPED_STATES:
         return (
             "The DeskDive session is stopped "
-            f"(state: {state}). Start the session on the desktop, then run "
+            f"({detail}). Start the session on the desktop, then run "
             "again."
         )
 
-    return None
+    if not state:
+        return None
+
+    known = sorted(READY_STATES | STOPPED_STATES | NOT_APPROVED_STATES)
+
+    return (
+        f"DeskDive returned an unknown session state '{raw_state}' "
+        f"({detail}). Known states: {', '.join(known)}. "
+        "Check the DeskDive version or the session on the desktop, then "
+        "run again."
+    )
+
+
+def approval_kind(data: Any) -> str:
+    """The error kind for an approval problem: review or protocol/state."""
+
+    if _has_review(data) or _state_name(data) in NOT_APPROVED_STATES:
+        return "not_approved"
+
+    return "protocol"
 
 
 def _nested_json(data: Any) -> Any:
@@ -294,6 +360,9 @@ class DeskDiveBridge:
         self._request_id = 0
         self._observation_count = 0
         self._last_envelope: dict[str, Any] | None = None
+        self._schemas: dict[str, dict[str, Any]] = {}
+        self._schemas_loaded = False
+        self._last_monitor_id: str | None = None
         self.goal = ""
 
     @property
@@ -321,6 +390,23 @@ class DeskDiveBridge:
                 detail=exe,
             )
 
+        # The MCP process uses the job folder as its working directory, so
+        # the folder and the evidence folder must exist before it starts.
+        if self.job is not None:
+            try:
+                (self.job / "evidence" / "desktop").mkdir(
+                    parents=True,
+                    exist_ok=True,
+                )
+            except OSError as exc:
+                raise DeskDiveError(
+                    "Could not create the job folder "
+                    f"'{self.job}': {exc}. Pass a full folder path with "
+                    "--job.",
+                    kind="error",
+                    detail=str(self.job),
+                ) from exc
+
         try:
             client = MCPStdioClient(
                 command,
@@ -347,12 +433,20 @@ class DeskDiveBridge:
         self._client = client
         self._started = True
 
+        try:
+            self._load_schemas()
+        except DeskDiveError:
+            self.close()
+            raise
+
         return self
 
     def close(self) -> None:
         client = self._client
         self._client = None
         self._started = False
+        self._schemas = {}
+        self._schemas_loaded = False
 
         if client is None:
             return
@@ -368,15 +462,132 @@ class DeskDiveBridge:
     def __exit__(self, exc_type, exc, traceback) -> None:
         self.close()
 
+    def _load_schemas(self) -> None:
+        """Read each tool's input schema from ``tools/list`` once."""
+
+        if self._schemas_loaded:
+            return
+
+        client = self._client
+
+        if client is None:
+            raise DeskDiveError(
+                "DeskDive is not running",
+                kind="protocol",
+            )
+
+        try:
+            tools = client.list_tools()
+        except MCPError as exc:
+            raise DeskDiveError(
+                f"DeskDive tool list failed: {exc}",
+                kind="protocol",
+                detail=str(exc),
+            ) from exc
+
+        schemas: dict[str, dict[str, Any]] = {}
+
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+
+            tool_name = tool.get("name")
+
+            if not isinstance(tool_name, str) or not tool_name:
+                continue
+
+            schema = tool.get("inputSchema")
+            schemas[tool_name] = schema if isinstance(schema, dict) else {}
+
+        self._schemas = schemas
+        self._schemas_loaded = True
+
+    def _prepare_arguments(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Send only the fields that the tool's input schema names."""
+
+        schema = self._schemas.get(name)
+
+        if schema is None:
+            available = ", ".join(sorted(self._schemas)) or "(none)"
+            raise DeskDiveError(
+                f"DeskDive does not list the tool '{name}'. Available "
+                f"tools: {available}. Check the DeskDive version, then run "
+                "again.",
+                kind="protocol",
+            )
+
+        props = schema.get("properties") if isinstance(schema, dict) else None
+
+        if not isinstance(props, dict):
+            raw = json.dumps(schema, ensure_ascii=False, default=str)[:200]
+            raise DeskDiveError(
+                f"DeskDive tool '{name}' has no usable input schema "
+                f"(got {raw}). Check the DeskDive version, then run again.",
+                kind="protocol",
+            )
+
+        kept = {
+            key: value
+            for key, value in arguments.items()
+            if key in props and value is not None
+        }
+        required = schema.get("required")
+
+        if isinstance(required, list):
+            for field in required:
+                if not isinstance(field, str) or field in kept:
+                    continue
+
+                prop = props.get(field)
+
+                if isinstance(prop, dict) and "default" in prop:
+                    kept[field] = prop["default"]
+                    continue
+
+                fields = ", ".join(sorted(props)) or "(none)"
+                raise DeskDiveError(
+                    f"DeskDive tool '{name}' requires the field '{field}', "
+                    "but Office Agent does not send it. Schema fields: "
+                    f"{fields}. Check the DeskDive version, then run again.",
+                    kind="protocol",
+                )
+
+        action = kept.get("action")
+        action_schema = props.get("action")
+
+        if isinstance(action, dict) and isinstance(action_schema, dict):
+            action_props = action_schema.get("properties")
+
+            if isinstance(action_props, dict):
+                for key in action:
+                    if key in action_props:
+                        continue
+
+                    names = ", ".join(sorted(action_props)) or "(none)"
+                    raise DeskDiveError(
+                        f"DeskDive tool '{name}' does not accept the action "
+                        f"'{key}'. Schema actions: {names}. Check the "
+                        "DeskDive version, then run again.",
+                        kind="protocol",
+                    )
+
+        return kept
+
     def _call(
         self,
         name: str,
         arguments: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self.start()
+        self._load_schemas()
+        prepared = self._prepare_arguments(name, arguments or {})
 
         try:
-            result = self._client.call_tool(name, arguments or {})
+            result = self._client.call_tool(name, prepared)
         except MCPError as exc:
             raise DeskDiveError(
                 f"DeskDive tool '{name}' failed: {exc}",
@@ -425,7 +636,11 @@ class DeskDiveBridge:
         problem = approval_problem(data)
 
         if problem:
-            raise DeskDiveError(problem, kind="not_approved", detail=result.get("text", ""))
+            raise DeskDiveError(
+                problem,
+                kind=approval_kind(data),
+                detail=result.get("text", ""),
+            )
 
         return data
 
@@ -439,7 +654,7 @@ class DeskDiveBridge:
         if problem:
             raise DeskDiveError(
                 problem,
-                kind="not_approved",
+                kind=approval_kind(status),
                 detail=json.dumps(status, ensure_ascii=False, default=str)[:500],
             )
 
@@ -495,13 +710,21 @@ class DeskDiveBridge:
     ) -> dict[str, Any]:
         """Capture one HUD-free observation: metadata and JPEG bytes (base64)."""
 
-        arguments: dict[str, Any] = {"include_image": bool(include_image)}
+        # Only fields named in the tool's input schema reach DeskDive.
+        # ``include_image`` is not in DeskDive 0.4.2; it is dropped there
+        # and kept only for a version whose schema names it.
+        arguments: dict[str, Any] = {}
+
+        if not include_image:
+            arguments["include_image"] = False
 
         if max_size is not None:
             arguments["max_size"] = [int(max_size[0]), int(max_size[1])]
 
-        if monitor_id:
-            arguments["monitor_id"] = str(monitor_id)
+        chosen_monitor = monitor_id or self._last_monitor_id
+
+        if chosen_monitor:
+            arguments["monitor_id"] = str(chosen_monitor)
 
         if roi:
             arguments["roi"] = dict(roi)
@@ -522,6 +745,13 @@ class DeskDiveBridge:
         if isinstance(meta.get("envelope"), dict):
             self._last_envelope = meta["envelope"]
 
+        known_monitor = meta.get("monitor_id")
+
+        if isinstance(known_monitor, str) and known_monitor.strip():
+            self._last_monitor_id = known_monitor.strip()
+
+        # DeskDive sends the screenshot as an MCP image content block:
+        # {"type": "image", "mimeType": "image/jpeg", "data": "<base64>"}.
         images = result.get("images") or []
         image = images[0] if images else None
         image_data = (
@@ -601,7 +831,11 @@ class DeskDiveBridge:
                 )
 
             if problem:
-                raise DeskDiveError(problem, kind="not_approved", detail=text)
+                raise DeskDiveError(
+                    problem,
+                    kind=approval_kind(data) if approval_problem(data) else "not_approved",
+                    detail=text,
+                )
 
             raise DeskDiveError(
                 "DeskDive action failed: "
@@ -613,7 +847,11 @@ class DeskDiveBridge:
         problem = approval_problem(data)
 
         if problem:
-            raise DeskDiveError(problem, kind="not_approved", detail=text)
+            raise DeskDiveError(
+                problem,
+                kind=approval_kind(data),
+                detail=text,
+            )
 
         return data
 

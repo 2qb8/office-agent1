@@ -86,19 +86,77 @@ while True:
     elif method == "notifications/initialized":
         continue
     elif method == "tools/list":
-        names = [
-            "desktop_observe",
-            "desktop_act",
-            "overlay_annotate",
-            "session_status",
-            "session_resume",
-            "session_stop",
+        point = {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}}
+        target = {"type": "object", "properties": {"point": point, "query": {"type": "string"}}}
+        action = {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "key": {"type": "object", "properties": {"chord": {"type": "array"}}},
+                "click": {"type": "object", "properties": {"target": target, "button": {"type": "string"}, "count": {"type": "integer"}}},
+                "move": {"type": "object"},
+                "drag": {"type": "object"},
+                "scroll": {"type": "object", "properties": {"target": target, "delta": {"type": "integer"}}},
+                "inspect": {"type": "object"},
+                "wait": {"type": "object", "properties": {"secs": {"type": "number"}, "nanos": {"type": "integer"}}},
+                "circle": {"type": "object"},
+                "box": {"type": "object"},
+                "arrow": {"type": "object"},
+                "label": {"type": "object"},
+            },
+        }
+        empty = {"type": "object", "properties": {}, "additionalProperties": False}
+        schemas = {
+            "desktop_observe": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "monitor_id": {"type": "string", "minLength": 1},
+                    "max_size": {"type": "array"},
+                    "roi": {"type": "object"},
+                    "since_observation_id": {"type": "integer"},
+                },
+            },
+            "desktop_act": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "envelope": {"type": "object"},
+                    "action": action,
+                    "post_action": {"type": "string", "default": "automatic"},
+                    "return_observation": {"type": "boolean", "default": False},
+                },
+            },
+            "overlay_annotate": {
+                "type": "object",
+                "required": ["shapes"],
+                "properties": {
+                    "envelope": {"type": "object"},
+                    "base_revision": {"type": "integer"},
+                    "shapes": {"type": "array"},
+                },
+            },
+            "session_status": empty,
+            "session_resume": empty,
+            "session_stop": empty,
+        }
+        if MODE == "schema_required":
+            schemas["desktop_observe"] = {
+                "type": "object",
+                "required": ["include_image"],
+                "properties": {
+                    "include_image": {"type": "boolean"},
+                    "max_size": {"type": "array"},
+                    "monitor_id": {"type": "string"},
+                },
+            }
+        if MODE == "no_observe_tool":
+            schemas.pop("desktop_observe", None)
+        tools = [
+            {"name": name, "inputSchema": schema}
+            for name, schema in schemas.items()
         ]
-        send({
-            "jsonrpc": "2.0",
-            "id": mid,
-            "result": {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in names]},
-        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}})
     elif method == "tools/call":
         params = msg.get("params") or {}
         name = params.get("name")
@@ -106,15 +164,20 @@ while True:
         log({"tool": name, "arguments": args})
         if name == "session_status":
             if MODE == "review":
-                data = {"state": "reviewing", "session_id": "fake", "review": {"id": "r1"}}
+                data = {"state": "reviewing", "session_id": "fake", "review_id": "r1"}
+            elif MODE == "unknown_state":
+                data = {"state": "mystery", "session_id": "fake", "review_id": None}
             else:
-                data = {"state": "active", "session_id": "fake"}
+                data = {"state": "ready", "session_id": "fake", "review_id": None}
             send({"jsonrpc": "2.0", "id": mid, "result": text_result(data)})
         elif name == "session_resume":
-            data = {"state": "reviewing" if MODE == "review" else "active"}
+            if MODE == "review":
+                data = {"state": "reviewing", "review_id": "r1"}
+            else:
+                data = {"state": "ready", "review_id": None}
             send({"jsonrpc": "2.0", "id": mid, "result": text_result(data)})
         elif name == "session_stop":
-            send({"jsonrpc": "2.0", "id": mid, "result": text_result({"state": "stopped"})})
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result({"state": "terminated", "review_id": None})})
         elif name == "overlay_annotate":
             send({"jsonrpc": "2.0", "id": mid, "result": text_result({"status": "ok"})})
         elif name == "desktop_observe":
@@ -379,7 +442,7 @@ class DeskDiveBridgeTests(FakeServerCase):
             observes[0]["arguments"]["max_size"],
             [1024, 640],
         )
-        self.assertTrue(observes[0]["arguments"]["include_image"])
+        self.assertNotIn("include_image", observes[0]["arguments"])
 
     def test_act_sends_one_action_with_the_last_envelope(self):
         bridge = self.bridge()
@@ -411,7 +474,7 @@ class DeskDiveBridgeTests(FakeServerCase):
             arguments["envelope"]["session_id"],
             "fake",
         )
-        self.assertEqual(arguments["request_id"], "1")
+        self.assertNotIn("request_id", arguments)
 
     def test_missing_deskdive_names_the_path_and_setting(self):
         bridge = DeskDiveBridge(
@@ -441,6 +504,8 @@ class DeskDiveBridgeTests(FakeServerCase):
             self.assertEqual(caught.exception.kind, "not_approved")
             self.assertIn("not approved", str(caught.exception))
             self.assertIn("Confirm", str(caught.exception))
+            self.assertIn("reviewing", str(caught.exception))
+            self.assertIn("review_id: r1", str(caught.exception))
         finally:
             bridge.close()
 
@@ -482,9 +547,102 @@ class DeskDiveBridgeTests(FakeServerCase):
         finally:
             bridge.close()
 
-        self.assertEqual(status["state"], "active")
-        self.assertEqual(stopped["state"], "stopped")
+        self.assertEqual(status["state"], "ready")
+        self.assertEqual(stopped["state"], "terminated")
         self.assertEqual(len(self.tools_called("session_stop")), 1)
+
+    def test_fields_missing_from_the_schema_are_not_sent(self):
+        bridge = self.bridge()
+
+        try:
+            bridge.start()
+            bridge.observe(max_size=[800, 600], monitor_id="mon-2")
+            bridge.act({"wait": {"secs": 1.0, "nanos": 0}})
+        finally:
+            bridge.close()
+
+        observe_args = self.tools_called("desktop_observe")[0]["arguments"]
+
+        self.assertNotIn("include_image", observe_args)
+        self.assertEqual(observe_args["max_size"], [800, 600])
+        self.assertEqual(observe_args["monitor_id"], "mon-2")
+
+        act_args = self.tools_called("desktop_act")[0]["arguments"]
+
+        self.assertNotIn("request_id", act_args)
+        self.assertIn("action", act_args)
+        self.assertIn("wait", act_args["action"])
+
+    def test_missing_job_folder_is_created_before_start(self):
+        job = self.root / "new-job" / "nested"
+        bridge = DeskDiveBridge(job=job, path=self.script, env=self.env())
+
+        self.assertFalse(job.exists())
+
+        try:
+            bridge.start()
+            observation = bridge.observe(max_size=[640, 480])
+        finally:
+            bridge.close()
+
+        self.assertTrue(job.is_dir())
+        self.assertTrue((job / "evidence" / "desktop").is_dir())
+        self.assertTrue(Path(observation["image_path"]).is_file())
+        self.assertEqual(
+            Path(observation["image_path"]).parent,
+            job / "evidence" / "desktop",
+        )
+
+    def test_unknown_state_raises_clear_error_with_raw_state(self):
+        bridge = self.bridge("unknown_state")
+
+        try:
+            with self.assertRaises(DeskDiveError) as caught:
+                bridge.start()
+                bridge.session_start("test")
+        finally:
+            bridge.close()
+
+        message = str(caught.exception)
+
+        self.assertEqual(caught.exception.kind, "protocol")
+        self.assertIn("mystery", message)
+        self.assertIn("state: mystery", message)
+        self.assertIn("review_id: null", message)
+
+    def test_schema_change_gives_a_clear_error(self):
+        bridge = self.bridge("schema_required")
+
+        try:
+            bridge.start()
+
+            with self.assertRaises(DeskDiveError) as caught:
+                bridge.observe(max_size=[640, 480])
+        finally:
+            bridge.close()
+
+        message = str(caught.exception)
+
+        self.assertEqual(caught.exception.kind, "protocol")
+        self.assertIn("desktop_observe", message)
+        self.assertIn("include_image", message)
+        self.assertIn("Schema fields", message)
+
+    def test_missing_tool_in_list_gives_a_clear_error(self):
+        bridge = self.bridge("no_observe_tool")
+
+        try:
+            bridge.start()
+
+            with self.assertRaises(DeskDiveError) as caught:
+                bridge.observe()
+        finally:
+            bridge.close()
+
+        message = str(caught.exception)
+
+        self.assertIn("does not list the tool 'desktop_observe'", message)
+        self.assertIn("Available tools", message)
 
 
 # ----------------------------------------------------------------------
@@ -1068,6 +1226,25 @@ class DeskCliTests(FakeServerCase):
         self.assertEqual(code, 0, buffer.getvalue())
         self.assertEqual(setting.read_text(encoding="utf-8").strip(), str(self.script))
         self.assertIn("Saved DeskDive path", buffer.getvalue())
+
+    def test_desk_command_creates_a_missing_job_folder(self):
+        env = dict(os.environ)
+        env.update(self.env())
+        env["DESKDIVE_PATH"] = str(self.script)
+        job = self.root / "new-cli-job" / "nested"
+        buffer = io.StringIO()
+
+        self.assertFalse(job.exists())
+
+        with patch.dict(os.environ, env, clear=True), redirect_stdout(buffer):
+            code = main(["desk", "--job", str(job), "--observe"])
+
+        self.assertEqual(code, 0, buffer.getvalue())
+        self.assertTrue(job.is_dir())
+        self.assertTrue((job / "evidence" / "desktop").is_dir())
+        self.assertTrue(
+            (job / "evidence" / "desktop" / "observe-001.jpg").is_file()
+        )
 
     def test_desk_command_stop_calls_session_stop(self):
         env = dict(os.environ)

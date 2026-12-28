@@ -443,6 +443,13 @@ def command_desk(arguments: argparse.Namespace) -> int:
         )
         return 0
 
+    # The MCP process uses the job folder as its working directory.
+    try:
+        (job / "evidence" / "desktop").mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"ERROR: could not create the job folder '{job}': {exc}")
+        return 1
+
     if arguments.stop:
         bridge = deskdive.DeskDiveBridge(
             job=job,
