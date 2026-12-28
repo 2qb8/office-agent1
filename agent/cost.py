@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +139,7 @@ class CostTracker:
         prompt_tokens: int,
         completion_tokens: int,
         tokens_estimated: bool,
+        duration_seconds: float | None = None,
     ) -> dict[str, Any]:
         route = str(route or "unknown")
         provider = str(provider or default_provider(route) or "custom")
@@ -159,6 +161,11 @@ class CostTracker:
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
             "tokens_estimated": bool(tokens_estimated),
+            "duration_seconds": (
+                round(max(0.0, float(duration_seconds)), 3)
+                if duration_seconds is not None
+                else None
+            ),
             "free": False,
             "cost_usd": None,
             "cost_estimated": True,
@@ -360,11 +367,15 @@ class TrackingLLM:
         except Exception:
             pass
 
+        started = time.monotonic()
+
         reply = self.inner.generate(
             prompt,
             temperature=temperature,
             max_tokens=max_tokens,
         )
+
+        duration = time.monotonic() - started
 
         usage = getattr(self.inner, "last_usage", None)
         model = str(
@@ -407,6 +418,7 @@ class TrackingLLM:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             tokens_estimated=tokens_estimated,
+            duration_seconds=duration,
         )
 
         return reply

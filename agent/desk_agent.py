@@ -34,6 +34,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -43,6 +44,8 @@ from agent import cost, router
 from agent.deskdive import DeskDiveBridge, DeskDiveError
 
 DEFAULT_MAX_STEPS = 12
+DEFAULT_ACTION_MAX_TOKENS = 900
+MAX_TOKENS_ENV = "DESK_MAX_TOKENS"
 OBSERVE_MAX_SIZE = (1024, 640)
 MAX_IMAGE_WIDTH = 1024
 MAX_IMAGE_QUALITY = 70
@@ -68,6 +71,7 @@ STATUS_BY_KIND = {
 DESK_SYSTEM_PROMPT = """You drive a Windows desktop through DeskDive.
 You get one screen summary and one screenshot of the current screen.
 Choose exactly ONE next action and answer with one strict JSON object only.
+Reply with the JSON action only, no reasoning or explanation.
 No prose. No markdown fences.
 
 Allowed replies:
@@ -115,23 +119,100 @@ def _number(value: Any, name: str, *, low: float, high: float) -> float:
     return number
 
 
+def resolve_action_max_tokens(
+    env: Mapping[str, str] | None = None,
+    override: int | None = None,
+) -> int:
+    """Output limit for one action reply, from setting, env or default."""
+
+    if override is not None:
+        try:
+            value = int(override)
+        except (TypeError, ValueError):
+            value = 0
+
+        if value > 0:
+            return value
+
+    values = os.environ if env is None else env
+    raw = str(values.get(MAX_TOKENS_ENV) or "").strip()
+
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+
+        if value > 0:
+            return value
+
+    return DEFAULT_ACTION_MAX_TOKENS
+
+
+def _last_json_object(text: str) -> dict[str, Any] | None:
+    """Last valid JSON object in text, to skip a short reasoning block."""
+
+    decoder = json.JSONDecoder()
+    found: dict[str, Any] | None = None
+    index = 0
+
+    while True:
+        start = text.find("{", index)
+
+        if start < 0:
+            break
+
+        try:
+            item, end = decoder.raw_decode(text, start)
+        except (TypeError, ValueError):
+            index = start + 1
+            continue
+
+        if isinstance(item, dict):
+            found = item
+
+        index = max(end, start + 1)
+
+    return found
+
+
 def parse_action(reply: str) -> dict[str, Any]:
-    """Parse one strict JSON action reply from the vision model."""
+    """Parse one JSON action reply from the vision model."""
 
     text = str(reply or "").strip()
 
     if not text:
         raise DeskActionError("the model returned an empty reply")
 
-    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
-
-    if fence:
-        text = fence.group(1).strip()
+    data: Any = None
+    parse_error: Exception | None = None
 
     try:
         data = json.loads(text)
     except (TypeError, ValueError) as exc:
-        raise DeskActionError(f"the model reply is not valid JSON: {exc}") from None
+        parse_error = exc
+    else:
+        if not isinstance(data, dict):
+            raise DeskActionError("the model reply is not a JSON object")
+
+    if data is None:
+        fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+
+        if fence:
+            try:
+                fenced = json.loads(fence.group(1).strip())
+            except (TypeError, ValueError):
+                fenced = None
+
+            if isinstance(fenced, dict):
+                data = fenced
+
+    if data is None:
+        data = _last_json_object(text)
+
+    if data is None:
+        detail = str(parse_error) if parse_error else "no JSON object found"
+        raise DeskActionError(f"the model reply is not valid JSON: {detail}")
 
     if not isinstance(data, dict):
         raise DeskActionError("the model reply is not a JSON object")
@@ -537,13 +618,17 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
         tokens_note = (
             "estimated" if call.get("tokens_estimated") else "from provider"
         )
+        duration = call.get("duration_seconds")
+        duration_text = (
+            f"{duration:.2f}s" if isinstance(duration, (int, float)) else "unknown"
+        )
         lines.append(
             f"Model call {index}: route={call.get('route')} "
             f"provider={call.get('provider')} model={call.get('model')} "
             f"prompt_tokens={call.get('prompt_tokens')} "
             f"completion_tokens={call.get('completion_tokens')} "
             f"tokens={tokens_note} cost={cost_text} "
-            f"note={call.get('note')}"
+            f"duration={duration_text} note={call.get('note')}"
         )
 
     for item in payload.get("history") or []:
@@ -606,6 +691,7 @@ def run_desk_task(
     goal: str,
     *,
     max_steps: int = DEFAULT_MAX_STEPS,
+    max_tokens: int | None = None,
     bridge: DeskDiveBridge | None = None,
     llm: Any = None,
     env: Mapping[str, str] | None = None,
@@ -623,6 +709,7 @@ def run_desk_task(
 
     goal_text = " ".join(str(goal or "").split())
     limit = max(1, int(max_steps))
+    action_tokens = resolve_action_max_tokens(env, max_tokens)
     tracker = cost.CostTracker()
     payload: dict[str, Any] = {
         "ok": False,
@@ -778,29 +865,68 @@ def run_desk_task(
                 {"role": "user", "content": user_content},
             ]
 
-            try:
-                reply = tracked.generate(
-                    messages,
-                    temperature=0.0,
-                    max_tokens=300,
-                )
-            except Exception as exc:
-                status = "model_error"
-                error = f"The vision model call failed: {exc}"
+            action: dict[str, Any] | None = None
+            action_error: DeskActionError | None = None
+            model_error: Exception | None = None
+            reply = ""
+            call_limit = action_tokens
+
+            for attempt in range(2):
+                try:
+                    reply = tracked.generate(
+                        messages,
+                        temperature=0.0,
+                        max_tokens=call_limit,
+                    )
+                except Exception as exc:
+                    model_error = exc
+                    action_error = None
+                    reply = ""
+
+                    if attempt == 0:
+                        call_limit *= 2
+                        continue
+
+                    break
+
+                model_error = None
+
+                try:
+                    action = parse_action(reply)
+                except DeskActionError as exc:
+                    action_error = exc
+                    action = None
+
+                    if attempt == 0:
+                        call_limit *= 2
+                        continue
+
+                    break
+
+                action_error = None
                 break
 
-            try:
-                action = parse_action(reply)
-            except DeskActionError as exc:
+            if model_error is not None:
+                status = "model_error"
+                raw_note = (
+                    f"; raw reply: {str(reply)[:500]!r}"
+                    if str(reply or "").strip()
+                    else "; raw reply: (empty)"
+                )
+                error = f"The vision model call failed: {model_error}{raw_note}"
+                break
+
+            if action is None:
                 status = "invalid_action"
-                error = str(exc)
+                raw_reply = str(reply or "")[:500]
+                error = f"{action_error}; raw reply: {raw_reply!r}"
                 history.append(
                     {
                         "step": step,
                         "action": {"action": "invalid"},
-                        "reply": str(reply)[:400],
+                        "reply": raw_reply[:400],
                         "ok": False,
-                        "error": str(exc),
+                        "error": str(action_error),
                     }
                 )
                 break

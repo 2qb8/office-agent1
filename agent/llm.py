@@ -79,6 +79,7 @@ class OpenAICompatibleLLM(LLM):
         timeout: int = 120,
         fallback_models: list[str] | None = None,
         response_format: dict[str, Any] | None = None,
+        think: bool | None = None,
         max_attempts: int = 3,
         retry_base_seconds: float = 2.0,
         retry_max_seconds: float = 4.0,
@@ -92,6 +93,9 @@ class OpenAICompatibleLLM(LLM):
         # JSON schema here into a grammar, so the reply cannot be malformed.
         # Servers that do not support it are simply not given one.
         self.response_format = response_format
+        # Ollama thinking models accept ``think: false``. Servers that do
+        # not know the field are asked again without it.
+        self.think = think
 
         self.fallback_models = fallback_models or []
 
@@ -141,38 +145,42 @@ class OpenAICompatibleLLM(LLM):
         failures: list[LLMError] = []
 
         for model in models:
-            try:
-                return self._generate_with_model(
-                    model=model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
-
-            except LLMError as exc:
-                # A server too old to know ``response_format`` refuses the
-                # request outright. The prompt and the validator still work
-                # there, so ask again without the schema rather than fail.
-                if self.response_format is not None and exc.status == 400:
-                    print(
-                        f"LLM {model}: the server refused the JSON schema "
-                        f"({exc.detail[:120]}); continuing without it"
+            while True:
+                try:
+                    return self._generate_with_model(
+                        model=model,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
                     )
 
-                    self.response_format = None
-
-                    try:
-                        return self._generate_with_model(
-                            model=model,
-                            messages=messages,
-                            temperature=temperature,
-                            max_tokens=max_tokens,
+                except LLMError as exc:
+                    # A server too old to know ``response_format`` refuses
+                    # the request outright. The prompt and the validator
+                    # still work there, so ask again without the schema.
+                    if self.response_format is not None and exc.status == 400:
+                        print(
+                            f"LLM {model}: the server refused the JSON schema "
+                            f"({exc.detail[:120]}); continuing without it"
                         )
-                    except LLMError as plain:
-                        exc = plain
 
-                errors.append(f"{model}: {exc}")
-                failures.append(exc)
+                        self.response_format = None
+                        continue
+
+                    # An Ollama server without ``think`` support refuses the
+                    # request; ask once more without the field.
+                    if self.think is not None and exc.status == 400:
+                        print(
+                            f"LLM {model}: the server refused the think "
+                            f"setting ({exc.detail[:120]}); continuing without it"
+                        )
+
+                        self.think = None
+                        continue
+
+                    errors.append(f"{model}: {exc}")
+                    failures.append(exc)
+                    break
 
         first = failures[0]
 
@@ -214,6 +222,8 @@ class OpenAICompatibleLLM(LLM):
         if self.response_format is not None:
             payload["response_format"] = self.response_format
 
+        if self.think is not None:
+            payload["think"] = self.think
 
         last_error = "Unknown error"
         last_status: int | None = None

@@ -250,9 +250,11 @@ class ScriptedVisionLLM:
         self.last_usage: dict | None = None
         self.last_model: str | None = None
         self.calls: list = []
+        self.options: list[dict] = []
 
     def generate(self, prompt, **kwargs):
         self.calls.append(prompt)
+        self.options.append(dict(kwargs))
         index = min(len(self.calls) - 1, len(self.replies) - 1)
         reply = self.replies[index]
 
@@ -727,6 +729,21 @@ class ActionTests(unittest.TestCase):
         with self.assertRaises(DeskActionError):
             parse_action("I will click the button now.")
 
+    def test_json_action_after_reasoning_text_is_parsed(self):
+        action = parse_action(
+            'I should type the text now. {"note":"thinking"}\n'
+            '{"action":"type","text":"test ok 123"}'
+        )
+
+        self.assertEqual(action, {"action": "type", "text": "test ok 123"})
+
+        click = parse_action(
+            'The button is visible.\n'
+            '{"action":"click","element":"Send"}'
+        )
+
+        self.assertEqual(click["element"], "Send")
+
     def test_invalid_actions_are_rejected(self):
         bad = [
             "",
@@ -848,6 +865,7 @@ class VisionRouterTests(unittest.TestCase):
         self.assertEqual(client.model, "qwen3-vl:2b")
         self.assertEqual(client.api_key, "")
         self.assertIn("11434", client.base_url)
+        self.assertIs(client.think, False)
 
         explicit = {
             "LLM_MODEL": "qwen2.5-vl:7b",
@@ -1078,6 +1096,10 @@ class DeskAgentTests(FakeServerCase):
         self.assertEqual(len(report["model_calls"]), 3)
         self.assertEqual(len(report["history"]), 3)
 
+        for call in report["model_calls"]:
+            self.assertIsInstance(call["duration_seconds"], (int, float))
+            self.assertGreaterEqual(call["duration_seconds"], 0.0)
+
         log = (self.job / "run.log").read_text(encoding="utf-8")
 
         self.assertIn("Task: desk", log)
@@ -1085,6 +1107,90 @@ class DeskAgentTests(FakeServerCase):
         self.assertIn("Screenshots: 3", log)
         self.assertIn("Model cost: free (Gemini free tier, 3 calls)", log)
         self.assertIn("provider=gemini", log)
+        self.assertIn("duration=", log)
+
+        # The action call has its own output limit and a no-reasoning prompt.
+        self.assertEqual(llm.options[0]["max_tokens"], 900)
+        self.assertIn("no reasoning", llm.calls[0][0]["content"].lower())
+
+    def test_empty_reply_retries_with_doubled_output_limit(self):
+        llm = ScriptedVisionLLM(
+            [
+                "",
+                '{"action":"type","text":"test ok 123"}',
+                '{"action":"done","summary":"Typed the text"}',
+            ]
+        )
+        result = run_desk_task(
+            self.job,
+            "Open Notepad and type test ok 123",
+            max_steps=4,
+            bridge=self.bridge(),
+            llm=llm,
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["summary"], "Typed the text")
+        self.assertEqual(len(llm.options), 3)
+        self.assertEqual(llm.options[0]["max_tokens"], 900)
+        self.assertEqual(llm.options[1]["max_tokens"], 1800)
+
+    def test_reasoning_before_json_in_loop_is_accepted(self):
+        llm = ScriptedVisionLLM(
+            'I need to finish.\n{"action":"done","summary":"Finished"}'
+        )
+        result = run_desk_task(
+            self.job,
+            "Finish the task",
+            bridge=self.bridge(),
+            llm=llm,
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["summary"], "Finished")
+
+    def test_action_output_limit_can_be_set_by_env_or_argument(self):
+        llm = ScriptedVisionLLM('{"action":"done"}')
+        result = run_desk_task(
+            self.job,
+            "Done",
+            bridge=self.bridge(),
+            llm=llm,
+            env={"DESK_MAX_TOKENS": "1200"},
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(llm.options[0]["max_tokens"], 1200)
+
+        llm = ScriptedVisionLLM('{"action":"done"}')
+        result = run_desk_task(
+            self.job,
+            "Done",
+            bridge=self.bridge(),
+            llm=llm,
+            env={"DESK_MAX_TOKENS": "1200"},
+            max_tokens=500,
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(llm.options[0]["max_tokens"], 500)
+
+    def test_unparsable_reply_fails_with_the_raw_reply(self):
+        llm = ScriptedVisionLLM("I think I should click the button.")
+        result = run_desk_task(
+            self.job,
+            "Click the button",
+            bridge=self.bridge(),
+            llm=llm,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "invalid_action")
+        self.assertIn("not valid JSON", result["error"])
+        self.assertIn("I think I should click the button.", result["error"])
+        self.assertEqual(len(llm.options), 2)
+        self.assertEqual(llm.options[1]["max_tokens"], 1800)
 
     def test_stop_flag_stops_before_the_first_action(self):
         (self.job / "STOP").write_text("stop\n", encoding="utf-8")
@@ -1135,6 +1241,8 @@ class DeskAgentTests(FakeServerCase):
         self.assertIn("not valid JSON", result["error"])
         self.assertEqual(self.tools_called("desktop_act"), [])
         self.assertEqual(result["steps"], 1)
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(llm.options[1]["max_tokens"], 1800)
 
     def test_ask_stops_and_keeps_the_question(self):
         llm = ScriptedVisionLLM(

@@ -735,6 +735,7 @@ def create_vision_llm(
             model=model,
             timeout=180,
             max_attempts=1,
+            think=False,
         )
     elif route.name == "paid-vision":
         if route.provider == "openai":

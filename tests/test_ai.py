@@ -134,6 +134,29 @@ class LlmClientTests(unittest.TestCase):
         self.assertNotIn("response_format", retried)
         self.assertIsNone(client.response_format)
 
+    def test_think_false_is_sent_and_dropped_after_a_refusal(self):
+        client = self.client(think=False)
+
+        refusal = FakeResponse(400, text="unknown field think")
+        accepted = FakeResponse(200, completion('{"action":"done"}'))
+
+        with mock.patch(
+            "agent.llm.requests.post",
+            side_effect=[refusal, accepted],
+        ) as post:
+            reply = client.generate("Hello", max_tokens=900)
+
+        self.assertEqual(reply, '{"action":"done"}')
+        self.assertEqual(post.call_count, 2)
+
+        first = post.call_args_list[0].kwargs["json"]
+        retried = post.call_args_list[1].kwargs["json"]
+
+        self.assertIs(first["think"], False)
+        self.assertEqual(first["max_tokens"], 900)
+        self.assertNotIn("think", retried)
+        self.assertIsNone(client.think)
+
     def test_errors_carry_the_status_and_the_provider_message(self):
         with mock.patch(
             "agent.llm.requests.post",
