@@ -94,6 +94,12 @@ class CostTracker:
     def __init__(self, prices: dict[str, Any] | None = None) -> None:
         self.prices = prices if prices is not None else load_prices()
         self.calls: list[dict[str, Any]] = []
+        self.screenshots = 0
+
+    def add_screenshots(self, count: int = 1) -> None:
+        """Count screenshots sent to a vision model in this task."""
+
+        self.screenshots += max(0, int(count))
 
     def free_label(self, route: str) -> str | None:
         free_routes = self.prices.get("free_routes") or {}
@@ -218,6 +224,7 @@ class CostTracker:
 
         base: dict[str, Any] = {
             "calls": count,
+            "screenshots": int(self.screenshots),
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
@@ -277,13 +284,41 @@ def _calls_word(count: int) -> str:
     return "call" if count == 1 else "calls"
 
 
+def _content_text(content: Any) -> str:
+    """Text of one message content, without image bytes."""
+
+    if isinstance(content, str):
+        return content
+
+    if isinstance(content, (list, tuple)):
+        parts: list[str] = []
+
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                kind = str(part.get("type") or "")
+
+                if kind == "text" or "text" in part and kind != "image_url":
+                    parts.append(str(part.get("text") or ""))
+                elif kind in {"image_url", "image"}:
+                    parts.append("[image]")
+
+        return "\n".join(parts)
+
+    if isinstance(content, dict):
+        return _content_text(content.get("text", ""))
+
+    return str(content or "")
+
+
 def _prompt_text(prompt: Any) -> str:
     if isinstance(prompt, str):
         return prompt
 
     if isinstance(prompt, (list, tuple)):
         return "\n".join(
-            str(item.get("content", ""))
+            _content_text(item.get("content", ""))
             for item in prompt
             if isinstance(item, dict)
         )

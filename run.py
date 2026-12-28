@@ -404,6 +404,130 @@ def ai_test() -> int:
     return 1
 
 
+def command_desk(arguments: argparse.Namespace) -> int:
+    """Drive the Windows desktop through DeskDive (MCP over stdio)."""
+
+    from agent import deskdive, router
+
+    if arguments.set_path:
+        try:
+            target = deskdive.save_deskdive_path(arguments.set_path)
+        except ValueError as exc:
+            print(f"ERROR: {exc}")
+            return 1
+
+        print(f"Saved DeskDive path in {target}")
+        print(f"DeskDive path: {deskdive.deskdive_path()}")
+        return 0
+
+    job = (
+        Path(arguments.job).expanduser().resolve()
+        if arguments.job
+        else Path.cwd() / "jobs" / "desk"
+    )
+    env = None
+
+    if arguments.deskdive_path:
+        env = dict(os.environ)
+        env[deskdive.DESKDIVE_ENV] = arguments.deskdive_path
+
+    if arguments.status:
+        path = arguments.deskdive_path or deskdive.deskdive_path(env)
+        found = deskdive.deskdive_exists(path, env)
+        print(f"DeskDive path: {path} ({'found' if found else 'missing'})")
+        print(
+            router.describe_vision_routes(
+                env,
+                probe_ollama=lambda url: False,
+            )
+        )
+        return 0
+
+    if arguments.stop:
+        bridge = deskdive.DeskDiveBridge(
+            job=job,
+            env=env,
+            path=arguments.deskdive_path,
+        )
+
+        try:
+            bridge.start()
+            bridge.session_stop()
+            print("DeskDive session stopped.")
+            return 0
+        except deskdive.DeskDiveError as exc:
+            print(f"ERROR: {exc}")
+            return 1
+        finally:
+            bridge.close()
+
+    if arguments.goal:
+        from agent.desk_agent import run_desk_task
+
+        result = run_desk_task(
+            job,
+            arguments.goal,
+            max_steps=arguments.max_steps,
+            env=env,
+            use_ai=False if arguments.no_ai else None,
+        )
+
+        print(f"Status: {result['status']}")
+        print(f"Steps:  {result['steps']}/{result['max_steps']}")
+        print(f"Screenshots: {result['screenshots']}")
+
+        if result.get("model_cost", {}).get("text"):
+            print(f"Model cost: {result['model_cost']['text']}")
+
+        if result.get("output"):
+            print(f"Last screenshot: {result['output']}")
+
+        if result.get("summary"):
+            print(f"Summary: {result['summary']}")
+
+        if result.get("question"):
+            print(f"Question: {result['question']}")
+
+        if result.get("error"):
+            print(f"Error: {result['error']}")
+
+        return 0 if result["ok"] else 1
+
+    # Default: start a session and show one observation as text.
+    from agent.desk_agent import screen_summary
+
+    bridge = deskdive.DeskDiveBridge(
+        job=job,
+        env=env,
+        path=arguments.deskdive_path,
+    )
+
+    try:
+        bridge.start()
+        bridge.session_start("observe screen")
+        observation = bridge.observe(max_size=[1024, 640])
+        print(screen_summary(observation.get("meta")))
+
+        if observation.get("image_path"):
+            print(f"Screenshot: {observation['image_path']}")
+
+        print(
+            "Image bytes (base64): "
+            f"{len(observation.get('image_base64') or '')}"
+        )
+        return 0
+    except deskdive.DeskDiveError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    finally:
+        if bridge.started:
+            try:
+                bridge.session_stop()
+            except Exception:
+                pass
+        bridge.close()
+
+
 def choose_provider() -> str:
     from agent.llm_factory import PROVIDERS
 
@@ -549,6 +673,56 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not call a model; use only local rules and cached specs.",
     )
 
+    desk_parser = subparsers.add_parser(
+        "desk",
+        help="Drive the Windows desktop through DeskDive (MCP stdio)",
+    )
+    desk_parser.add_argument("--job", default=None)
+    desk_parser.add_argument(
+        "--goal",
+        default=None,
+        help="Run the see-think-act loop for this goal",
+    )
+    desk_parser.add_argument(
+        "--observe",
+        action="store_true",
+        help="Start a session and print one observation as text (default)",
+    )
+    desk_parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Show the DeskDive path and vision routes",
+    )
+    desk_parser.add_argument(
+        "--stop",
+        action="store_true",
+        help="Stop the current DeskDive session",
+    )
+    desk_parser.add_argument(
+        "--max-steps",
+        dest="max_steps",
+        type=int,
+        default=12,
+    )
+    desk_parser.add_argument(
+        "--no-ai",
+        dest="no_ai",
+        action="store_true",
+        help="Do not call a vision model",
+    )
+    desk_parser.add_argument(
+        "--set-path",
+        dest="set_path",
+        default=None,
+        help="Save the DeskDive executable path",
+    )
+    desk_parser.add_argument(
+        "--deskdive-path",
+        dest="deskdive_path",
+        default=None,
+        help="Use this DeskDive executable for this run",
+    )
+
     subparsers.add_parser(
         "tools",
         help="List tools and their actions",
@@ -590,7 +764,15 @@ def main(argv: list[str] | None = None) -> int:
         argv
         and not argv[0].startswith("-")
         and argv[0]
-        not in {"run", "init", "report", "recipe", "tools", "ai"}
+        not in {
+            "run",
+            "init",
+            "report",
+            "recipe",
+            "tools",
+            "ai",
+            "desk",
+        }
     ):
         argv.insert(0, "run")
 
@@ -618,6 +800,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if arguments.command == "recipe":
         return command_recipe(arguments)
+
+    if arguments.command == "desk":
+        return command_desk(arguments)
 
     if arguments.command == "tools":
         return command_tools()

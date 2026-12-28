@@ -1,0 +1,907 @@
+"""A small see-think-act loop for Windows desktop tasks.
+
+One step is:
+
+    observe through DeskDive
+    -> send a compact text summary and a downscaled screenshot to a vision model
+    -> get exactly one action as strict JSON
+    -> do it through DeskDive
+    -> repeat until done, ask, the step limit or the stop flag
+
+The loop never sends more than one action per model step. Every observation
+image stays inside the job folder under ``evidence/desktop/``. Model tokens,
+cost and screenshot count are logged with the existing cost tracker into
+``report.json`` and ``run.log`` of the task folder.
+
+Actions the model may return (strict JSON, one object, no prose):
+
+    {"action": "click", "x": 0.5, "y": 0.3}
+    {"action": "click", "element": "Send"}
+    {"action": "type", "text": "hello"}
+    {"action": "key", "keys": ["ctrl", "s"]}
+    {"action": "scroll", "x": 0.5, "y": 0.5, "delta": -3}
+    {"action": "wait", "seconds": 1}
+    {"action": "done", "summary": "what was achieved"}
+    {"action": "ask", "question": "what you need from the user"}
+
+Coordinates are normalized from 0.0 to 1.0 of the full source screen, which
+is what DeskDive uses for ``point`` targets. ``element`` becomes a DeskDive
+``query`` target (visible element text).
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Mapping
+
+from agent import cost, router
+from agent.deskdive import DeskDiveBridge, DeskDiveError
+
+DEFAULT_MAX_STEPS = 12
+OBSERVE_MAX_SIZE = (1024, 640)
+MAX_IMAGE_WIDTH = 1024
+MAX_IMAGE_QUALITY = 70
+STOP_FILES = ("STOP", "stop.flag", "DESK_STOP")
+ALLOWED_ACTIONS = (
+    "click",
+    "type",
+    "key",
+    "scroll",
+    "wait",
+    "done",
+    "ask",
+)
+
+STATUS_BY_KIND = {
+    "missing": "deskdive_missing",
+    "not_approved": "not_approved",
+    "tool": "deskdive_error",
+    "protocol": "deskdive_error",
+    "error": "deskdive_error",
+}
+
+DESK_SYSTEM_PROMPT = """You drive a Windows desktop through DeskDive.
+You get one screen summary and one screenshot of the current screen.
+Choose exactly ONE next action and answer with one strict JSON object only.
+No prose. No markdown fences.
+
+Allowed replies:
+{"action":"click","x":0.5,"y":0.3}
+{"action":"click","element":"Send"}
+{"action":"type","text":"hello"}
+{"action":"key","keys":["ctrl","s"]}
+{"action":"scroll","x":0.5,"y":0.5,"delta":-3}
+{"action":"wait","seconds":1}
+{"action":"done","summary":"what was achieved"}
+{"action":"ask","question":"what you need from the user"}
+
+Rules:
+- x and y are normalized screen coordinates from 0.0 to 1.0 of the full
+  source screen.
+- Use click with element only when that visible text appears in the screen
+  summary. Otherwise click a point read from the screenshot.
+- One action per reply. Never list two actions.
+- Use done when the goal is complete. Use ask when you cannot continue safely.
+- Risky clicks wait for a local Confirm on the desktop. If a step is not
+  approved, stop and say so; never try to bypass it.
+"""
+
+
+class DeskActionError(ValueError):
+    """The model reply is not one valid desk action."""
+
+
+# ----------------------------------------------------------------------
+# Action parsing and mapping
+# ----------------------------------------------------------------------
+
+
+def _number(value: Any, name: str, *, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DeskActionError(f"'{name}' must be a number")
+
+    number = float(value)
+
+    if number < low or number > high:
+        raise DeskActionError(
+            f"'{name}' must be between {low:g} and {high:g}, got {number:g}"
+        )
+
+    return number
+
+
+def parse_action(reply: str) -> dict[str, Any]:
+    """Parse one strict JSON action reply from the vision model."""
+
+    text = str(reply or "").strip()
+
+    if not text:
+        raise DeskActionError("the model returned an empty reply")
+
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+
+    if fence:
+        text = fence.group(1).strip()
+
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise DeskActionError(f"the model reply is not valid JSON: {exc}") from None
+
+    if not isinstance(data, dict):
+        raise DeskActionError("the model reply is not a JSON object")
+
+    action = str(data.get("action") or "").strip().lower()
+
+    if action not in ALLOWED_ACTIONS:
+        raise DeskActionError(
+            f"unknown action '{action or '(empty)'}'; allowed: "
+            + ", ".join(ALLOWED_ACTIONS)
+        )
+
+    if action == "click":
+        element = str(data.get("element") or "").strip()
+
+        if element:
+            button = str(data.get("button") or "left").strip().lower()
+            count = data.get("count", 1)
+
+            if button not in {"left", "right", "middle"}:
+                raise DeskActionError(
+                    f"click button must be left, right or middle, got '{button}'"
+                )
+
+            if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+                raise DeskActionError("click count must be a positive integer")
+
+            return {
+                "action": "click",
+                "element": element,
+                "button": button,
+                "count": min(count, 10),
+            }
+
+        if "x" not in data or "y" not in data:
+            raise DeskActionError(
+                "click needs 'x' and 'y' (0..1) or 'element' text"
+            )
+
+        x = _number(data.get("x"), "x", low=0.0, high=1.0)
+        y = _number(data.get("y"), "y", low=0.0, high=1.0)
+        button = str(data.get("button") or "left").strip().lower()
+
+        if button not in {"left", "right", "middle"}:
+            raise DeskActionError(
+                f"click button must be left, right or middle, got '{button}'"
+            )
+
+        count = data.get("count", 1)
+
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise DeskActionError("click count must be a positive integer")
+
+        return {
+            "action": "click",
+            "x": x,
+            "y": y,
+            "button": button,
+            "count": min(count, 10),
+        }
+
+    if action == "type":
+        typed = data.get("text")
+
+        if not isinstance(typed, str) or not typed:
+            raise DeskActionError("type needs a non-empty 'text' string")
+
+        return {"action": "type", "text": typed}
+
+    if action == "key":
+        raw = data.get("keys", data.get("chord"))
+
+        if isinstance(raw, str):
+            raw = [raw]
+
+        if not isinstance(raw, list) or not raw:
+            raise DeskActionError(
+                "key needs a non-empty 'keys' list, for example [\"ctrl\", \"s\"]"
+            )
+
+        keys = [str(item).strip() for item in raw if str(item).strip()]
+
+        if not keys:
+            raise DeskActionError("key needs at least one key name")
+
+        return {"action": "key", "keys": keys}
+
+    if action == "scroll":
+        if "delta" not in data:
+            raise DeskActionError("scroll needs 'delta'")
+
+        delta = data.get("delta")
+
+        if isinstance(delta, bool) or not isinstance(delta, int) or delta == 0:
+            raise DeskActionError("scroll 'delta' must be a non-zero integer")
+
+        x = _number(data.get("x", 0.5), "x", low=0.0, high=1.0)
+        y = _number(data.get("y", 0.5), "y", low=0.0, high=1.0)
+
+        if abs(delta) > 20:
+            raise DeskActionError("scroll 'delta' must be between -20 and 20")
+
+        return {"action": "scroll", "x": x, "y": y, "delta": delta}
+
+    if action == "wait":
+        seconds = _number(
+            data.get("seconds", 1),
+            "seconds",
+            low=0.0,
+            high=60.0,
+        )
+
+        return {"action": "wait", "seconds": seconds}
+
+    if action == "done":
+        return {
+            "action": "done",
+            "summary": str(data.get("summary") or "").strip(),
+        }
+
+    question = str(data.get("question") or "").strip()
+
+    if not question:
+        raise DeskActionError("ask needs a non-empty 'question' string")
+
+    return {"action": "ask", "question": question}
+
+
+def to_desktop_action(action: dict[str, Any]) -> dict[str, Any] | None:
+    """Map one model action to the DeskDive ``desktop_act`` action object."""
+
+    kind = str(action.get("action") or "")
+
+    if kind == "click":
+        element = str(action.get("element") or "").strip()
+        target = (
+            {"query": element}
+            if element
+            else {
+                "point": {
+                    "x": float(action.get("x", 0.5)),
+                    "y": float(action.get("y", 0.5)),
+                }
+            }
+        )
+
+        return {
+            "click": {
+                "target": target,
+                "button": str(action.get("button") or "left"),
+                "count": int(action.get("count") or 1),
+            }
+        }
+
+    if kind == "type":
+        return {"text": str(action.get("text") or "")}
+
+    if kind == "key":
+        return {"key": {"chord": [str(item) for item in action.get("keys") or []]}}
+
+    if kind == "scroll":
+        return {
+            "scroll": {
+                "target": {
+                    "point": {
+                        "x": float(action.get("x", 0.5)),
+                        "y": float(action.get("y", 0.5)),
+                    }
+                },
+                "delta": int(action.get("delta") or 0),
+            }
+        }
+
+    if kind == "wait":
+        return {
+            "wait": {
+                "secs": float(action.get("seconds", 1.0)),
+                "nanos": 0,
+            }
+        }
+
+    return None
+
+
+# ----------------------------------------------------------------------
+# Screen summary and image handling
+# ----------------------------------------------------------------------
+
+
+def _window_text(window: Any) -> str:
+    if isinstance(window, str):
+        return " ".join(window.split())[:300]
+
+    if isinstance(window, dict):
+        parts: list[str] = []
+
+        for key in ("title", "name", "app", "application", "process", "class"):
+            value = window.get(key)
+
+            if isinstance(value, str) and value.strip():
+                parts.append(f"{key}: {value.strip()}")
+
+        if parts:
+            return "; ".join(parts)[:400]
+
+    return json.dumps(window, ensure_ascii=False, default=str)[:300]
+
+
+def _ocr_text(ocr: Any) -> str:
+    texts: list[str] = []
+
+    if isinstance(ocr, list):
+        for item in ocr:
+            if isinstance(item, str) and item.strip():
+                texts.append(item.strip())
+            elif isinstance(item, dict):
+                value = item.get("text")
+
+                if isinstance(value, str) and value.strip():
+                    texts.append(value.strip())
+    elif isinstance(ocr, dict):
+        for value in ocr.values():
+            if isinstance(value, str) and value.strip():
+                texts.append(value.strip())
+
+    return " | ".join(texts)[:1500]
+
+
+def screen_summary(meta: Any) -> str:
+    """Compact text summary of one observation for the vision model."""
+
+    meta = meta if isinstance(meta, dict) else {}
+    lines: list[str] = []
+    width = meta.get("width")
+    height = meta.get("height")
+
+    if width and height:
+        lines.append(f"Screen image: {width}x{height} px")
+
+    bounds = meta.get("bounds")
+
+    if bounds is not None:
+        lines.append(
+            "Source bounds: "
+            + json.dumps(bounds, ensure_ascii=False, default=str)[:200]
+        )
+
+    active = meta.get("active_window") or meta.get("window")
+
+    if active:
+        lines.append("Active window: " + _window_text(active))
+
+    pointer = meta.get("pointer")
+
+    if pointer is not None:
+        lines.append(
+            "Pointer: "
+            + json.dumps(pointer, ensure_ascii=False, default=str)[:160]
+        )
+
+    monitors = meta.get("monitors")
+
+    if monitors is not None:
+        lines.append(
+            "Monitors: "
+            + json.dumps(monitors, ensure_ascii=False, default=str)[:300]
+        )
+
+    visible = _ocr_text(meta.get("ocr"))
+
+    if visible:
+        lines.append("Visible text: " + visible)
+
+    for key in ("observation_id", "status"):
+        if meta.get(key) is not None:
+            lines.append(f"{key}: {str(meta[key])[:120]}")
+
+    summary = "\n".join(lines) or "(no screen metadata)"
+
+    return summary[:2000]
+
+
+def prepare_image(
+    image_base64: str,
+    mime_type: str = "image/jpeg",
+    *,
+    max_width: int = MAX_IMAGE_WIDTH,
+    quality: int = MAX_IMAGE_QUALITY,
+) -> tuple[bytes, str]:
+    """Decode a screenshot and downscale it for the vision model."""
+
+    if not image_base64:
+        return b"", ""
+
+    try:
+        raw = base64.b64decode(image_base64)
+    except Exception:
+        return b"", ""
+
+    if not raw:
+        return b"", ""
+
+    try:
+        from PIL import Image
+
+        image = Image.open(io.BytesIO(raw))
+
+        if image.width > max_width:
+            ratio = max_width / float(image.width)
+            new_height = max(1, int(round(image.height * ratio)))
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+            image = image.resize((max_width, new_height), resample)
+
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
+
+        output = io.BytesIO()
+        image.save(output, format="JPEG", quality=int(quality))
+
+        return output.getvalue(), "image/jpeg"
+    except Exception:
+        return raw, mime_type or "image/jpeg"
+
+
+def stop_requested(job: Path | str) -> bool:
+    """True when a stop flag file exists in the job folder."""
+
+    root = Path(job)
+
+    return any((root / name).exists() for name in STOP_FILES)
+
+
+# ----------------------------------------------------------------------
+# Report and log
+# ----------------------------------------------------------------------
+
+
+def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
+    job = Path(job).expanduser().resolve()
+    job.mkdir(parents=True, exist_ok=True)
+    report_path = job / "report.json"
+    report: dict[str, Any] = {}
+
+    if report_path.is_file():
+        try:
+            existing = json.loads(report_path.read_text(encoding="utf-8"))
+
+            if isinstance(existing, dict):
+                report.update(existing)
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    report.update(
+        {
+            "task": "desk",
+            "goal": payload.get("goal"),
+            "status": payload.get("status"),
+            "ok": bool(payload.get("ok")),
+            "steps": payload.get("steps", 0),
+            "max_steps": payload.get("max_steps"),
+            "screenshots": payload.get("screenshots", 0),
+            "model_route": payload.get("model_route"),
+            "model_cost": payload.get("model_cost"),
+            "model_calls": payload.get("model_calls") or [],
+            "history": payload.get("history") or [],
+            "evidence": payload.get("evidence") or [],
+            "summary": payload.get("summary"),
+            "question": payload.get("question"),
+        }
+    )
+
+    if payload.get("error"):
+        report["error"] = payload["error"]
+
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, default=str) + "\n",
+        encoding="utf-8",
+    )
+
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    lines: list[str] = [
+        "Task: desk",
+        f"Goal: {payload.get('goal') or ''}",
+        f"Status: {payload.get('status')}",
+        f"Steps: {payload.get('steps', 0)}/{payload.get('max_steps')}",
+        f"Screenshots: {payload.get('screenshots', 0)}",
+    ]
+    summary = payload.get("model_cost") or {}
+
+    if isinstance(summary, dict) and summary.get("text"):
+        lines.append(f"Model cost: {summary['text']}")
+
+    for index, call in enumerate(payload.get("model_calls") or [], start=1):
+        cost_text = (
+            "free"
+            if call.get("free")
+            else (
+                f"{cost.format_usd(float(call['cost_usd']))} (estimated)"
+                if call.get("cost_usd") is not None
+                else "cost not known"
+            )
+        )
+        tokens_note = (
+            "estimated" if call.get("tokens_estimated") else "from provider"
+        )
+        lines.append(
+            f"Model call {index}: route={call.get('route')} "
+            f"provider={call.get('provider')} model={call.get('model')} "
+            f"prompt_tokens={call.get('prompt_tokens')} "
+            f"completion_tokens={call.get('completion_tokens')} "
+            f"tokens={tokens_note} cost={cost_text} "
+            f"note={call.get('note')}"
+        )
+
+    for item in payload.get("history") or []:
+        action = item.get("action") or {}
+        kind = action.get("action") if isinstance(action, dict) else "?"
+        state = "OK" if item.get("ok") else "FAIL"
+
+        lines.append(
+            f"Step {item.get('step')} {kind}: {state}"
+            + (f" ({item.get('error')})" if item.get("error") else "")
+        )
+
+    if payload.get("error") and not payload.get("history"):
+        lines.append(f"Failure: {payload.get('error')}")
+
+    with (job / "run.log").open("a", encoding="utf-8") as handle:
+        for line in lines:
+            handle.write(f"{stamp}  {'DESK':<12}  {line}\n")
+
+
+# ----------------------------------------------------------------------
+# Task loop
+# ----------------------------------------------------------------------
+
+
+def _user_message(
+    goal: str,
+    step: int,
+    max_steps: int,
+    summary: str,
+    history: list[dict[str, Any]],
+) -> str:
+    lines = [
+        f"Goal: {goal}",
+        f"Step {step} of {max_steps}. Choose ONE next action.",
+        "",
+        "Screen summary:",
+        summary,
+    ]
+
+    recent = history[-4:]
+
+    if recent:
+        lines.append("")
+        lines.append("Recent steps:")
+
+        for item in recent:
+            action = item.get("action") or {}
+            lines.append(
+                f"- step {item.get('step')}: {json.dumps(action, ensure_ascii=False)}"
+                f" -> {'ok' if item.get('ok') else 'error'}"
+                + (f" ({item.get('error')})" if item.get("error") else "")
+            )
+
+    return "\n".join(lines)
+
+
+def run_desk_task(
+    job: Path | str,
+    goal: str,
+    *,
+    max_steps: int = DEFAULT_MAX_STEPS,
+    bridge: DeskDiveBridge | None = None,
+    llm: Any = None,
+    env: Mapping[str, str] | None = None,
+    probe_ollama: Any = None,
+    use_ai: bool | None = None,
+    route_name: str | None = None,
+) -> dict[str, Any]:
+    """Run one desktop task in a job folder: observe, think, act, repeat."""
+
+    job_path = Path(job).expanduser().resolve()
+    job_path.mkdir(parents=True, exist_ok=True)
+
+    for name in ("inputs", "output", "evidence"):
+        (job_path / name).mkdir(parents=True, exist_ok=True)
+
+    goal_text = " ".join(str(goal or "").split())
+    limit = max(1, int(max_steps))
+    tracker = cost.CostTracker()
+    payload: dict[str, Any] = {
+        "ok": False,
+        "status": "error",
+        "goal": goal_text,
+        "steps": 0,
+        "max_steps": limit,
+        "screenshots": 0,
+        "history": [],
+        "evidence": [],
+        "model_route": route_name or "",
+        "model_calls": [],
+        "model_cost": tracker.total(),
+        "error": "",
+        "summary": "",
+        "question": "",
+    }
+
+    if not goal_text:
+        payload["status"] = "missing_goal"
+        payload["error"] = "No goal was given for the desktop task."
+        _write_task_report(job_path, payload)
+        return payload
+
+    chosen_route = None
+    client = llm
+
+    if client is None:
+        if use_ai is False:
+            payload["status"] = "ai_off"
+            payload["error"] = (
+                "AI is turned off. A screen step needs a vision model; "
+                "use a free vision route instead."
+            )
+            _write_task_report(job_path, payload)
+            return payload
+
+        try:
+            chosen_route = router.select_vision_route(env, probe_ollama)
+        except router.VisionRouteError as exc:
+            payload["status"] = "no_vision_model"
+            payload["error"] = str(exc)
+            _write_task_report(job_path, payload)
+            return payload
+
+        client = router.create_vision_llm(chosen_route, env)
+        route_name = chosen_route.name
+        provider = chosen_route.provider or route_name
+        model = str(getattr(client, "model", "") or "")
+    else:
+        route_name = (
+            route_name
+            or str(getattr(client, "route", None) or "injected")
+        )
+
+        if route_name == "cache":
+            route_name = "injected"
+
+        provider = str(
+            getattr(client, "provider", None)
+            or cost.default_provider(route_name)
+            or "custom"
+        )
+        model = str(getattr(client, "model", None) or "")
+
+    payload["model_route"] = route_name
+    tracked = cost.TrackingLLM(
+        client,
+        tracker,
+        route=route_name,
+        provider=provider,
+        model=model,
+    )
+
+    own_bridge = bridge is None
+    active_bridge = bridge or DeskDiveBridge(job=job_path, env=env)
+    started = False
+    status = "error"
+    error = ""
+    final_summary = ""
+    question = ""
+    history: list[dict[str, Any]] = []
+    steps_done = 0
+    screenshots = 0
+    evidence: list[str] = []
+
+    try:
+        active_bridge.start()
+        started = True
+        active_bridge.session_start(goal_text)
+
+        for step in range(1, limit + 1):
+            if stop_requested(job_path):
+                status = "stopped"
+                error = (
+                    "Stop flag found in the job folder; the task stopped "
+                    "before the next action."
+                )
+                break
+
+            try:
+                observation = active_bridge.observe(
+                    max_size=list(OBSERVE_MAX_SIZE)
+                )
+            except DeskDiveError as exc:
+                status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
+                error = str(exc)
+                break
+
+            steps_done = step
+            image_b64 = str(observation.get("image_base64") or "")
+            image_path = observation.get("image_path")
+
+            if image_path:
+                evidence.append(str(image_path))
+
+            if image_b64:
+                screenshots += 1
+                tracker.add_screenshots(1)
+
+            summary = screen_summary(observation.get("meta"))
+            image_bytes, mime_type = prepare_image(
+                image_b64,
+                str(observation.get("mime_type") or "image/jpeg"),
+            )
+            user_text = _user_message(
+                goal_text,
+                step,
+                limit,
+                summary,
+                history,
+            )
+            user_content: Any
+
+            if image_bytes:
+                user_content = [
+                    {"type": "text", "text": user_text},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": (
+                                f"data:{mime_type};base64,"
+                                + base64.b64encode(image_bytes).decode("ascii")
+                            )
+                        },
+                    },
+                ]
+            else:
+                user_content = [{"type": "text", "text": user_text}]
+
+            messages = [
+                {"role": "system", "content": DESK_SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
+            ]
+
+            try:
+                reply = tracked.generate(
+                    messages,
+                    temperature=0.0,
+                    max_tokens=300,
+                )
+            except Exception as exc:
+                status = "model_error"
+                error = f"The vision model call failed: {exc}"
+                break
+
+            try:
+                action = parse_action(reply)
+            except DeskActionError as exc:
+                status = "invalid_action"
+                error = str(exc)
+                history.append(
+                    {
+                        "step": step,
+                        "action": {"action": "invalid"},
+                        "reply": str(reply)[:400],
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                )
+                break
+
+            if action["action"] == "done":
+                status = "done"
+                final_summary = str(action.get("summary") or "")
+                history.append(
+                    {
+                        "step": step,
+                        "action": action,
+                        "ok": True,
+                        "status": "done",
+                    }
+                )
+                break
+
+            if action["action"] == "ask":
+                status = "needs_human"
+                question = str(action.get("question") or "")
+                history.append(
+                    {
+                        "step": step,
+                        "action": action,
+                        "ok": True,
+                        "status": "ask",
+                    }
+                )
+                break
+
+            desktop_action = to_desktop_action(action)
+            envelope = (observation.get("meta") or {}).get("envelope")
+
+            try:
+                receipt = active_bridge.act(
+                    desktop_action,
+                    envelope=envelope if isinstance(envelope, dict) else None,
+                )
+            except DeskDiveError as exc:
+                status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
+                error = str(exc)
+                history.append(
+                    {
+                        "step": step,
+                        "action": action,
+                        "ok": False,
+                        "kind": exc.kind,
+                        "error": str(exc),
+                    }
+                )
+                break
+
+            history.append(
+                {
+                    "step": step,
+                    "action": action,
+                    "ok": True,
+                    "status": str((receipt or {}).get("status") or "executed"),
+                }
+            )
+        else:
+            status = "step_limit"
+            error = (
+                f"Reached the step limit of {limit} steps without finishing."
+            )
+    except DeskDiveError as exc:
+        status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
+        error = str(exc)
+    finally:
+        if started:
+            try:
+                active_bridge.session_stop()
+            except Exception:
+                pass
+
+        if own_bridge:
+            active_bridge.close()
+
+    payload.update(
+        {
+            "ok": status == "done",
+            "status": status,
+            "steps": steps_done,
+            "screenshots": screenshots,
+            "history": history,
+            "evidence": evidence,
+            "output": evidence[-1] if evidence else None,
+            "error": error,
+            "summary": final_summary,
+            "question": question,
+            "model_calls": tracker.calls,
+            "model_cost": tracker.total(),
+        }
+    )
+
+    try:
+        _write_task_report(job_path, payload)
+    except OSError as exc:
+        payload["error"] = (
+            (payload.get("error") + "; " if payload.get("error") else "")
+            + f"could not write report.json or run.log: {exc}"
+        )
+
+    return payload
