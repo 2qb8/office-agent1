@@ -435,12 +435,7 @@ def command_desk(arguments: argparse.Namespace) -> int:
         path = arguments.deskdive_path or deskdive.deskdive_path(env)
         found = deskdive.deskdive_exists(path, env)
         print(f"DeskDive path: {path} ({'found' if found else 'missing'})")
-        print(
-            router.describe_vision_routes(
-                env,
-                probe_ollama=lambda url: False,
-            )
-        )
+        print(router.describe_vision_routes(env))
         return 0
 
     # The MCP process uses the job folder as its working directory.

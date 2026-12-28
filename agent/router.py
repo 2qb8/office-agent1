@@ -12,8 +12,10 @@ loopback socket check and can be replaced in tests.
 
 from __future__ import annotations
 
+import json
 import os
 import socket
+import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
@@ -22,6 +24,8 @@ from agent.llm import OpenAICompatibleLLM
 
 OLLAMA_DEFAULT_URL = "http://localhost:11434/v1"
 OLLAMA_PROBE_TIMEOUT = 0.25
+OLLAMA_TAGS_TIMEOUT = 1.5
+OLLAMA_SMALL_VISION_CHOICE = "qwen3-vl:2b"
 
 FREE_NAMES = {"bundled", "ollama", "gemini", "openrouter-free", "chatbot"}
 
@@ -34,6 +38,7 @@ class Route:
     reason: str = ""
     provider: str | None = None
     vision: bool = False
+    model: str = ""
 
 
 class VisionRouteError(RuntimeError):
@@ -49,6 +54,8 @@ VISION_MODEL_HINTS = (
     "vl-",
     "vl:",
     "vl/",
+    "2.5vl",
+    "2vl",
     "llava",
     "moondream",
     "pixtral",
@@ -120,6 +127,71 @@ def ollama_reachable(base_url: str = OLLAMA_DEFAULT_URL) -> bool:
             return True
     except OSError:
         return False
+
+
+def ollama_api_url(base_url: str, path: str) -> str:
+    """Root Ollama API URL from an OpenAI-style base URL."""
+
+    root = str(base_url or OLLAMA_DEFAULT_URL).strip().rstrip("/")
+
+    if root.endswith("/v1"):
+        root = root[:-3]
+
+    return root + path
+
+
+def ollama_models(
+    base_url: str = OLLAMA_DEFAULT_URL,
+    timeout: float = OLLAMA_TAGS_TIMEOUT,
+) -> list[str]:
+    """Names of models installed in local Ollama, from ``/api/tags``."""
+
+    url = ollama_api_url(base_url, "/api/tags")
+
+    try:
+        request = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json"},
+        )
+
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:
+        return []
+
+    models = payload.get("models") if isinstance(payload, dict) else None
+    names: list[str] = []
+
+    for item in models or []:
+        if not isinstance(item, dict):
+            continue
+
+        name = item.get("name") or item.get("model")
+
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip())
+
+    return names
+
+
+def installed_vision_models(
+    base_url: str = OLLAMA_DEFAULT_URL,
+    list_models: Callable[[str], list[str]] | None = None,
+) -> list[str]:
+    """Installed Ollama model names that can read images, in API order."""
+
+    lister = list_models or ollama_models
+
+    try:
+        names = lister(base_url)
+    except Exception:
+        return []
+
+    return [
+        str(name).strip()
+        for name in names
+        if is_vision_model(str(name))
+    ]
 
 
 def route_candidates(
@@ -348,6 +420,7 @@ def create_route_llm(
 def vision_route_candidates(
     env: Mapping[str, str] | None = None,
     probe_ollama: Callable[[str], bool] | None = None,
+    list_ollama_models: Callable[[str], list[str]] | None = None,
 ) -> list[Route]:
     """Vision routes for screen work, free first and paid last.
 
@@ -439,34 +512,66 @@ def vision_route_candidates(
         )
     )
 
-    # 3. Local Ollama vision model.
+    # 3. Local Ollama vision model: choose one that is installed.
     ollama_url = (
         str(values.get("LLM_BASE_URL") or "").strip()
         if provider == "ollama"
         else ""
     ) or OLLAMA_DEFAULT_URL
-    ollama_model = explicit or (
-        configured if is_vision_model(configured) else ""
-    ) or "llava:7b"
-
-    if provider == "ollama":
-        ollama_ready = is_vision_model(ollama_model)
-        ollama_reason = (
-            f"configured provider, model {ollama_model}"
-            if ollama_ready
-            else f"model '{ollama_model}' is not a vision model"
-        )
-    else:
-        ollama_ready = (
+    ollama_up = (
+        True
+        if provider == "ollama"
+        else (
             bool(probe(ollama_url))
             if _is_loopback(ollama_url)
             else False
         )
+    )
+    forced_model = explicit or (
+        configured if configured and is_vision_model(configured) else ""
+    )
+
+    if forced_model:
+        ollama_model = forced_model
+    elif ollama_up:
+        installed = installed_vision_models(ollama_url, list_ollama_models)
+        ollama_model = installed[0] if installed else ""
+    else:
+        ollama_model = ""
+
+    if forced_model and not is_vision_model(forced_model):
+        ollama_ready = False
+        ollama_reason = f"model '{forced_model}' is not a vision model"
+    elif not ollama_up:
+        ollama_ready = False
+        ollama_reason = "local Ollama is not running"
+    elif not ollama_model:
+        ollama_ready = False
         ollama_reason = (
-            f"local Ollama is listening, model {ollama_model}"
-            if ollama_ready
-            else "local Ollama is not running"
+            "local Ollama is running but no vision model is installed; "
+            f"pull {OLLAMA_SMALL_VISION_CHOICE} (a small free choice): "
+            f"ollama pull {OLLAMA_SMALL_VISION_CHOICE}"
         )
+    elif not is_vision_model(ollama_model):
+        ollama_ready = False
+        ollama_reason = f"model '{ollama_model}' is not a vision model"
+    else:
+        ollama_ready = True
+        where = (
+            "configured provider"
+            if provider == "ollama"
+            else "local Ollama is listening"
+        )
+        setting = (
+            "LLM_VISION_MODEL"
+            if explicit
+            else (
+                "LLM_MODEL"
+                if configured and is_vision_model(configured)
+                else "installed vision model"
+            )
+        )
+        ollama_reason = f"{where}, {setting} {ollama_model}"
 
     routes.append(
         Route(
@@ -476,6 +581,7 @@ def vision_route_candidates(
             reason=ollama_reason,
             provider="ollama",
             vision=True,
+            model=ollama_model,
         )
     )
 
@@ -532,10 +638,15 @@ def vision_route_candidates(
 def select_vision_route(
     env: Mapping[str, str] | None = None,
     probe_ollama: Callable[[str], bool] | None = None,
+    list_ollama_models: Callable[[str], list[str]] | None = None,
 ) -> Route:
     """The first ready vision route, free first; raises when none is ready."""
 
-    for route in vision_route_candidates(env, probe_ollama):
+    for route in vision_route_candidates(
+        env,
+        probe_ollama,
+        list_ollama_models,
+    ):
         if route.available:
             return route
 
@@ -544,8 +655,9 @@ def select_vision_route(
         "  - Gemini free tier: set LLM_PROVIDER=gemini and LLM_API_KEY\n"
         "  - OpenRouter: set LLM_PROVIDER=openrouter, LLM_API_KEY and a "
         ":free vision model in LLM_VISION_MODEL (or LLM_MODEL)\n"
-        "  - Ollama: run a local vision model (for example llava:7b) and "
-        "keep Ollama running\n"
+        "  - Ollama: run Ollama and pull a small vision model "
+        f"(for example {OLLAMA_SMALL_VISION_CHOICE}: "
+        f"ollama pull {OLLAMA_SMALL_VISION_CHOICE})\n"
         "Optional paid route: set LLM_PROVIDER=openai (or openrouter) with "
         "a vision model and LLM_API_KEY."
     )
@@ -607,9 +719,16 @@ def create_vision_llm(
             str(values.get("LLM_BASE_URL") or "").strip()
             or OLLAMA_DEFAULT_URL
         )
-        model = explicit or (
-            configured if is_vision_model(configured) else ""
-        ) or "llava:7b"
+        model = (
+            str(getattr(route, "model", "") or "")
+            or explicit
+            or (configured if is_vision_model(configured) else "")
+        )
+
+        if not model:
+            installed = installed_vision_models(base_url)
+            model = installed[0] if installed else OLLAMA_SMALL_VISION_CHOICE
+
         client = OpenAICompatibleLLM(
             base_url=base_url,
             api_key="",
@@ -651,13 +770,14 @@ def create_vision_llm(
 def describe_vision_routes(
     env: Mapping[str, str] | None = None,
     probe_ollama: Callable[[str], bool] | None = None,
+    list_ollama_models: Callable[[str], list[str]] | None = None,
 ) -> str:
     """One line per vision route, for a status command or a log."""
 
     lines = ["Vision routes (free first, then optional paid):"]
 
     for index, route in enumerate(
-        vision_route_candidates(env, probe_ollama),
+        vision_route_candidates(env, probe_ollama, list_ollama_models),
         start=1,
     ):
         state = "ready" if route.available else "off"

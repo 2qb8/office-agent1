@@ -785,6 +785,7 @@ class VisionRouterTests(unittest.TestCase):
         route = router.select_vision_route(
             env,
             probe_ollama=lambda url: True,
+            list_ollama_models=lambda url: ["qwen3-vl:2b"],
         )
 
         self.assertEqual(route.name, "gemini")
@@ -832,14 +833,19 @@ class VisionRouterTests(unittest.TestCase):
         route = router.select_vision_route(
             env,
             probe_ollama=lambda url: True,
+            list_ollama_models=lambda url: [
+                "nomic-embed-text:latest",
+                "qwen3-vl:2b",
+            ],
         )
 
         self.assertEqual(route.name, "ollama")
         self.assertTrue(route.vision)
+        self.assertEqual(route.model, "qwen3-vl:2b")
 
         client = router.create_vision_llm(route, env)
 
-        self.assertEqual(client.model, "llava:7b")
+        self.assertEqual(client.model, "qwen3-vl:2b")
         self.assertEqual(client.api_key, "")
         self.assertIn("11434", client.base_url)
 
@@ -850,11 +856,60 @@ class VisionRouterTests(unittest.TestCase):
         routes = router.vision_route_candidates(
             explicit,
             probe_ollama=lambda url: True,
+            list_ollama_models=lambda url: ["qwen3-vl:2b"],
         )
         ollama = [item for item in routes if item.name == "ollama"][0]
 
         self.assertTrue(ollama.available)
+        self.assertEqual(ollama.model, "minicpm-v:8b")
         self.assertIn("minicpm-v:8b", ollama.reason)
+
+    def test_installed_vision_model_is_chosen_when_llava_is_absent(self):
+        route = router.select_vision_route(
+            {},
+            probe_ollama=lambda url: True,
+            list_ollama_models=lambda url: [
+                "llama3.2:3b",
+                "qwen3-vl:2b",
+            ],
+        )
+
+        self.assertEqual(route.name, "ollama")
+        self.assertEqual(route.model, "qwen3-vl:2b")
+        self.assertIn("qwen3-vl:2b", route.reason)
+
+    def test_text_only_installed_models_are_skipped(self):
+        routes = router.vision_route_candidates(
+            {},
+            probe_ollama=lambda url: True,
+            list_ollama_models=lambda url: [
+                "nomic-embed-text:latest",
+                "qwen2.5:3b",
+            ],
+        )
+        ollama = [item for item in routes if item.name == "ollama"][0]
+
+        self.assertFalse(ollama.available)
+        self.assertIn("no vision model is installed", ollama.reason)
+        self.assertIn("qwen3-vl:2b", ollama.reason)
+
+        with self.assertRaises(router.VisionRouteError) as caught:
+            router.select_vision_route(
+                {},
+                probe_ollama=lambda url: True,
+                list_ollama_models=lambda url: ["nomic-embed-text:latest"],
+            )
+
+        self.assertIn("qwen3-vl:2b", str(caught.exception))
+
+    def test_explicit_vision_model_wins_over_installed_models(self):
+        route = router.select_vision_route(
+            {"LLM_VISION_MODEL": "qwen2.5-vl:7b"},
+            probe_ollama=lambda url: True,
+            list_ollama_models=lambda url: ["qwen3-vl:2b"],
+        )
+
+        self.assertEqual(route.model, "qwen2.5-vl:7b")
 
     def test_free_routes_win_before_a_paid_key(self):
         env = {
@@ -865,6 +920,7 @@ class VisionRouterTests(unittest.TestCase):
         route = router.select_vision_route(
             env,
             probe_ollama=lambda url: True,
+            list_ollama_models=lambda url: ["qwen3-vl:2b"],
         )
 
         self.assertEqual(route.name, "ollama")
@@ -872,6 +928,7 @@ class VisionRouterTests(unittest.TestCase):
         route = router.select_vision_route(
             env,
             probe_ollama=lambda url: False,
+            list_ollama_models=lambda url: [],
         )
 
         self.assertEqual(route.name, "paid-vision")
@@ -1202,7 +1259,11 @@ class DeskCliTests(FakeServerCase):
         env["DESKDIVE_PATH"] = str(self.script)
         buffer = io.StringIO()
 
-        with patch.dict(os.environ, env, clear=True), redirect_stdout(buffer):
+        with patch.object(router, "ollama_reachable", return_value=False), patch.object(
+            router,
+            "ollama_models",
+            return_value=[],
+        ), patch.dict(os.environ, env, clear=True), redirect_stdout(buffer):
             code = main(["desk", "--status"])
 
         text = buffer.getvalue()
@@ -1211,6 +1272,52 @@ class DeskCliTests(FakeServerCase):
         self.assertIn("DeskDive path:", text)
         self.assertIn("Vision routes", text)
         self.assertIn("Gemini", text)
+
+    def test_desk_command_status_uses_the_real_ollama_probe(self):
+        env = {"DESKDIVE_PATH": str(self.script)}
+        buffer = io.StringIO()
+        probed: list[str] = []
+
+        def fake_probe(url: str) -> bool:
+            probed.append(url)
+            return True
+
+        with patch.object(
+            router,
+            "ollama_reachable",
+            side_effect=fake_probe,
+        ), patch.object(
+            router,
+            "ollama_models",
+            return_value=["nomic-embed-text:latest", "qwen3-vl:2b"],
+        ), patch.dict(os.environ, env, clear=True), redirect_stdout(buffer):
+            code = main(["desk", "--status"])
+
+        text = buffer.getvalue()
+
+        self.assertEqual(code, 0, text)
+        self.assertTrue(probed)
+        self.assertIn("11434", probed[0])
+        self.assertIn("qwen3-vl:2b", text)
+
+        ollama_lines = [
+            line for line in text.splitlines() if "ollama" in line.lower()
+        ]
+
+        self.assertTrue(ollama_lines, text)
+        self.assertTrue(
+            any("ready" in line for line in ollama_lines),
+            text,
+        )
+
+    def test_ollama_tags_selects_vision_models(self):
+        self.assertEqual(
+            router.ollama_api_url("http://127.0.0.1:11434/v1", "/api/tags"),
+            "http://127.0.0.1:11434/api/tags",
+        )
+        self.assertTrue(router.is_vision_model("qwen3-vl:2b"))
+        self.assertTrue(router.is_vision_model("qwen2.5vl:7b"))
+        self.assertFalse(router.is_vision_model("nomic-embed-text:latest"))
 
     def test_desk_command_set_path_saves_the_setting(self):
         setting = self.root / "deskdive.path"
