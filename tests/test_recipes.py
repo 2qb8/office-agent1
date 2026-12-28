@@ -14,7 +14,7 @@ from unittest.mock import patch
 from docx import Document
 from openpyxl import Workbook, load_workbook
 
-from agent import field_writer, prompts, report_engine, router
+from agent import cost, field_writer, prompts, report_engine, router
 from agent.models import ToolResult
 from agent.recipe_pipeline import (
     MAX_REPAIR_ROUNDS,
@@ -121,15 +121,25 @@ class ScriptedLLM:
         field_text: str = "Программа Hello скомпилирована, код возврата 0. Программа вывела: «hi».",
         missing_facts: list[str] | None = None,
         repair: dict | None = None,
+        usage: dict | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        route: str | None = None,
     ) -> None:
         self.recipe = recipe
         self.spec = spec
         self.field_text = field_text
         self.missing_facts = missing_facts or []
         self.repair = repair
+        self.usage = usage
+        self.provider = provider
+        self.model = model
+        self.route = route
+        self.last_usage: dict | None = None
         self.calls: list[str] = []
 
     def generate(self, messages, **kwargs):
+        self.last_usage = dict(self.usage) if self.usage is not None else None
         system = messages[0]["content"]
         self.calls.append(system)
 
@@ -1886,6 +1896,276 @@ class ToolRecipeTests(unittest.TestCase):
         self.assertIn("Status: ok", text)
         self.assertIn("lab_report_from_methodic", text)
         self.assertIn("reused from the job cache", text)
+
+
+class _KnownUsageLLM:
+    """A tiny model that sends back provider usage counts."""
+
+    def __init__(
+        self,
+        reply: str = "abcd",
+        usage: dict | None = None,
+        model: str = "gpt-4o-mini",
+    ) -> None:
+        self.reply = reply
+        self.usage = usage
+        self.model = model
+        self.last_usage = None
+        self.last_model = None
+
+    def generate(self, prompt, **kwargs):
+        self.last_usage = dict(self.usage) if self.usage is not None else None
+        return self.reply
+
+
+class _SilentLLM:
+    """A tiny model whose provider sends no usage counts."""
+
+    def __init__(self, reply: str = "abcd") -> None:
+        self.reply = reply
+
+    def generate(self, prompt, **kwargs):
+        return self.reply
+
+
+class ModelCostTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.job = self.root / "job"
+        (self.job / "inputs").mkdir(parents=True)
+        (self.job / "inputs" / "sales.csv").write_text(
+            "Region,Revenue\nNorth,100\nSouth,50\n", encoding="utf-8"
+        )
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def _spec(self) -> dict:
+        return {
+            "source": "inputs/sales.csv",
+            "output": "output/summary.xlsx",
+            "mode": "build",
+            "source_sheet": "Data",
+            "sheets": [
+                {
+                    "name": "Data",
+                    "action": "create",
+                    "headers": ["Region", "Revenue"],
+                    "rows": [["North", 100], ["South", 50]],
+                },
+                {
+                    "name": "Summary",
+                    "action": "create",
+                    "headers": ["Metric", "Value"],
+                    "rows": [["Total", "=SUM(Data!B2:B3)"]],
+                },
+            ],
+            "text_fields": {"summary": ""},
+        }
+
+    def _run(self, llm):
+        return run_recipe_job(
+            self.job,
+            brief="Sum revenue by region",
+            recipe="xlsx_data_task",
+            llm=llm,
+        )
+
+    def test_price_table_has_a_date_and_paid_providers(self):
+        prices = cost.load_prices()
+
+        self.assertTrue(prices.get("date"))
+
+        for provider in ("openai", "gemini", "openrouter"):
+            self.assertIn(provider, prices.get("providers", {}))
+
+        for route in ("bundled", "ollama", "gemini", "openrouter-free"):
+            self.assertIn(route, prices.get("free_routes", {}))
+
+    def test_provider_counts_are_used_and_reported(self):
+        llm = ScriptedLLM(
+            recipe="xlsx_data_task",
+            spec=self._spec(),
+            field_text="Two sheets, one formula.",
+            usage={"prompt_tokens": 2000, "completion_tokens": 1000},
+            provider="openai",
+            model="gpt-4o-mini",
+        )
+        result = self._run(llm)
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        calls = result["model_calls"]
+
+        self.assertEqual(len(calls), 2)
+
+        for call in calls:
+            self.assertEqual(call["route"], "injected")
+            self.assertEqual(call["provider"], "openai")
+            self.assertEqual(call["model"], "gpt-4o-mini")
+            self.assertEqual(call["prompt_tokens"], 2000)
+            self.assertEqual(call["completion_tokens"], 1000)
+            self.assertFalse(call["tokens_estimated"])
+            self.assertFalse(call["free"])
+            self.assertAlmostEqual(call["cost_usd"], 0.0009, places=8)
+
+        summary = result["model_cost"]
+
+        self.assertEqual(summary["calls"], 2)
+        self.assertEqual(summary["prompt_tokens"], 4000)
+        self.assertEqual(summary["completion_tokens"], 2000)
+        self.assertFalse(summary["tokens_estimated"])
+        self.assertAlmostEqual(summary["cost_usd"], 0.0018, places=8)
+        self.assertEqual(summary["text"], "about $0.0018 (2 calls)")
+
+        report = json.loads(
+            (self.job / "report.json").read_text(encoding="utf-8")
+        )
+
+        self.assertEqual(report["status"], "ok")
+        self.assertTrue(report["checks"])
+        self.assertEqual(report["model_cost"]["text"], summary["text"])
+        self.assertEqual(len(report["model_calls"]), 2)
+
+        log = (self.job / "run.log").read_text(encoding="utf-8")
+
+        self.assertIn("Status: ok", log)
+        self.assertIn("Check spec_match: OK", log)
+        self.assertIn("Model cost: about $0.0018 (2 calls)", log)
+        self.assertIn("provider=openai", log)
+
+    def test_missing_provider_counts_are_estimated_from_text(self):
+        tracker = cost.CostTracker()
+        llm = cost.TrackingLLM(
+            _SilentLLM(reply="abcd" * 10),
+            tracker,
+            route="injected",
+            provider="openai",
+            model="gpt-4o-mini",
+        )
+
+        self.assertEqual(llm.generate("hello"), "abcd" * 10)
+
+        call = tracker.calls[0]
+
+        self.assertTrue(call["tokens_estimated"])
+        self.assertEqual(call["prompt_tokens"], 2)  # 5 characters / 4
+        self.assertEqual(call["completion_tokens"], 10)  # 40 characters / 4
+        self.assertIn("tokens estimated from text length", call["note"])
+        self.assertAlmostEqual(
+            call["cost_usd"],
+            2 / 1_000_000 * 0.15 + 10 / 1_000_000 * 0.60,
+            places=9,
+        )
+
+        summary = tracker.total()
+
+        self.assertTrue(summary["tokens_estimated"])
+        self.assertIn("tokens estimated", summary["text"])
+
+    def test_recipe_run_marks_estimated_tokens_without_provider_counts(self):
+        llm = ScriptedLLM(
+            recipe="xlsx_data_task",
+            spec=self._spec(),
+            field_text="Two sheets, one formula.",
+            provider="openai",
+            model="gpt-4o-mini",
+        )
+        result = self._run(llm)
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        summary = result["model_cost"]
+
+        self.assertTrue(summary["tokens_estimated"])
+        self.assertGreater(summary["prompt_tokens"], 0)
+        self.assertGreater(summary["completion_tokens"], 0)
+        self.assertIn("tokens estimated", summary["text"])
+        self.assertIn("tokens estimated", result["model_calls"][0]["note"])
+
+    def test_all_free_routes_are_marked_free(self):
+        expected = {
+            "bundled": "bundled Qwen 3B",
+            "ollama": "Ollama",
+            "gemini": "Gemini free tier",
+            "openrouter-free": "OpenRouter :free",
+        }
+
+        for route, label in expected.items():
+            tracker = cost.CostTracker()
+            inner = _KnownUsageLLM(
+                reply="ok",
+                usage={"prompt_tokens": 100, "completion_tokens": 50},
+                model=f"model-{route}" if route != "openrouter-free" else "x:free",
+            )
+            llm = cost.TrackingLLM(
+                inner,
+                tracker,
+                route=route,
+                provider=cost.default_provider(route),
+                model=inner.model,
+            )
+            llm.generate("hi")
+
+            call = tracker.calls[0]
+            summary = tracker.total()
+
+            self.assertTrue(call["free"], route)
+            self.assertEqual(call["cost_usd"], 0.0, route)
+            self.assertIn("free route", call["note"], route)
+            self.assertTrue(summary["free"], route)
+            self.assertEqual(summary["cost_usd"], 0.0, route)
+            self.assertEqual(
+                summary["text"], f"free ({label}, 1 call)"
+            )
+
+    def test_bundled_recipe_run_shows_free_with_label_and_call_count(self):
+        llm = ScriptedLLM(
+            recipe="xlsx_data_task",
+            spec=self._spec(),
+            field_text="Two sheets, one formula.",
+            usage={"prompt_tokens": 20, "completion_tokens": 10},
+            provider="bundled",
+            model="bundled",
+            route="bundled",
+        )
+        result = self._run(llm)
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        self.assertTrue(result["model_cost"]["free"])
+        self.assertEqual(
+            result["model_cost"]["text"],
+            "free (bundled Qwen 3B, 2 calls)",
+        )
+
+        log = (self.job / "run.log").read_text(encoding="utf-8")
+
+        self.assertIn(
+            "Model cost: free (bundled Qwen 3B, 2 calls)", log
+        )
+
+    def test_paid_model_without_a_price_is_not_given_a_made_up_cost(self):
+        tracker = cost.CostTracker()
+        inner = _KnownUsageLLM(
+            reply="ok",
+            usage={"prompt_tokens": 1000, "completion_tokens": 500},
+            model="unknown-model",
+        )
+        llm = cost.TrackingLLM(
+            inner,
+            tracker,
+            route="injected",
+            provider="openai",
+            model="unknown-model",
+        )
+        llm.generate("hi")
+
+        call = tracker.calls[0]
+        summary = tracker.total()
+
+        self.assertIsNone(call["cost_usd"])
+        self.assertIn("no price in the table", call["note"])
+        self.assertIsNone(summary["cost_usd"])
+        self.assertIn("no price for unknown-model", summary["text"])
 
 
 if __name__ == "__main__":

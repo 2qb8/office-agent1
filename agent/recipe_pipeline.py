@@ -22,10 +22,11 @@ import hashlib
 import json
 import re
 import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from agent import field_writer, prompts, report_engine, router
+from agent import cost, field_writer, prompts, report_engine, router
 from agent.dataflow import ResolutionError, resolve_arguments
 from agent.docbuild import clean_text
 from agent.job import find_instruction_file
@@ -1591,6 +1592,128 @@ def _resolve_llm(
     return None, "chatbot", notes
 
 
+def _track_llm(
+    llm: Any,
+    tracker: cost.CostTracker | None,
+    route_name: str,
+) -> Any:
+    """Wrap a model client so every call is recorded with its cost."""
+
+    if llm is None or tracker is None:
+        return llm
+
+    route = str(getattr(llm, "route", None) or route_name or "injected")
+
+    if route == "cache":
+        route = "injected"
+
+    provider = str(
+        getattr(llm, "provider", None) or cost.default_provider(route) or "custom"
+    )
+    model = str(getattr(llm, "model", None) or "")
+
+    return cost.TrackingLLM(
+        llm,
+        tracker,
+        route=route,
+        provider=provider,
+        model=model,
+    )
+
+
+def _write_recipe_report(job: Path, payload: dict[str, Any]) -> None:
+    """Put the recipe status, checks and model cost in report.json and run.log."""
+
+    job = Path(job).expanduser().resolve()
+    job.mkdir(parents=True, exist_ok=True)
+    report_path = job / "report.json"
+    report: dict[str, Any] = {}
+
+    if report_path.is_file():
+        try:
+            existing = json.loads(report_path.read_text(encoding="utf-8"))
+
+            if isinstance(existing, dict):
+                report.update(existing)
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    report.update(
+        {
+            "recipe": payload.get("recipe"),
+            "status": payload.get("status"),
+            "ok": bool(payload.get("ok")),
+            "checked": bool(payload.get("checked")),
+            "from_cache": bool(payload.get("from_cache")),
+            "model_route": payload.get("model_route"),
+            "model_cost": payload.get("model_cost"),
+            "model_calls": payload.get("model_calls") or [],
+            "checks": payload.get("checks") or [],
+            "failures": payload.get("failures") or [],
+            "missing_facts": payload.get("missing_facts") or [],
+            "repair_rounds": payload.get("repair_rounds", 0),
+            "output": payload.get("output"),
+        }
+    )
+
+    if payload.get("error"):
+        report["error"] = payload["error"]
+
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, default=str) + "\n",
+        encoding="utf-8",
+    )
+
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    lines: list[str] = []
+    recipe_name = payload.get("recipe") or "(none)"
+
+    lines.append(f"Recipe: {recipe_name}")
+    lines.append(f"Status: {payload.get('status')}")
+
+    summary = payload.get("model_cost") or {}
+
+    if isinstance(summary, dict) and summary.get("text"):
+        lines.append(f"Model cost: {summary['text']}")
+
+    for index, call in enumerate(payload.get("model_calls") or [], start=1):
+        cost_text = (
+            "free"
+            if call.get("free")
+            else (
+                f"{cost.format_usd(float(call['cost_usd']))} (estimated)"
+                if call.get("cost_usd") is not None
+                else "cost not known"
+            )
+        )
+        tokens_note = "estimated" if call.get("tokens_estimated") else "from provider"
+        lines.append(
+            f"Model call {index}: route={call.get('route')} "
+            f"provider={call.get('provider')} model={call.get('model')} "
+            f"prompt_tokens={call.get('prompt_tokens')} "
+            f"completion_tokens={call.get('completion_tokens')} "
+            f"tokens={tokens_note} cost={cost_text} "
+            f"note={call.get('note')}"
+        )
+
+    checks = payload.get("checks") or []
+
+    for check in checks:
+        mark = "OK" if check.get("ok") else "FAIL"
+        lines.append(f"Check {check.get('name', 'check')}: {mark}")
+
+        for message in check.get("messages") or []:
+            lines.append(f"  {message}")
+
+    for failure in payload.get("failures") or []:
+        if not checks:
+            lines.append(f"Failure: {failure}")
+
+    with (job / "run.log").open("a", encoding="utf-8") as handle:
+        for line in lines:
+            handle.write(f"{stamp}  {'RECIPE':<12}  {line}\n")
+
+
 def run_recipe_job(
     job: Path,
     brief: str | Path | None = None,
@@ -1603,6 +1726,48 @@ def run_recipe_job(
     max_repair_rounds: int = MAX_REPAIR_ROUNDS,
 ) -> dict[str, Any]:
     """Run one recipe job from brief and inputs to a checked file."""
+
+    tracker = cost.CostTracker()
+    job_path = Path(job).expanduser().resolve()
+
+    payload = _run_recipe_job(
+        job,
+        brief=brief,
+        recipe=recipe,
+        llm=llm,
+        use_ai=use_ai,
+        allow_untrusted=allow_untrusted,
+        env=env,
+        probe_ollama=probe_ollama,
+        max_repair_rounds=max_repair_rounds,
+        tracker=tracker,
+    )
+    payload["model_calls"] = tracker.calls
+    payload["model_cost"] = tracker.total()
+
+    try:
+        _write_recipe_report(job_path, payload)
+    except OSError as exc:
+        payload["model_notes"] = list(payload.get("model_notes") or []) + [
+            f"could not write report.json or run.log: {exc}"
+        ]
+
+    return payload
+
+
+def _run_recipe_job(
+    job: Path,
+    brief: str | Path | None = None,
+    recipe: str | None = None,
+    llm: Any = None,
+    use_ai: bool | None = None,
+    allow_untrusted: bool = False,
+    env: Mapping[str, str] | None = None,
+    probe_ollama: Callable[[str], bool] | None = None,
+    max_repair_rounds: int = MAX_REPAIR_ROUNDS,
+    tracker: cost.CostTracker | None = None,
+) -> dict[str, Any]:
+    """The body of run_recipe_job, with a cost tracker for model calls."""
 
     job = Path(job).expanduser().resolve()
     job.mkdir(parents=True, exist_ok=True)
@@ -1635,6 +1800,7 @@ def run_recipe_job(
         field_results = cached["field_results"]
         from_cache = True
         ignored_text_fields: list[str] = []
+        llm = _track_llm(llm, tracker, model_route)
     else:
         from_cache = False
 
@@ -1646,6 +1812,8 @@ def run_recipe_job(
             )
         else:
             model_route = "injected"
+
+        llm = _track_llm(llm, tracker, model_route)
 
         recipes = load_recipes()
 

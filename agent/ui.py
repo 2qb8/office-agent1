@@ -433,6 +433,11 @@ def describe_recipe_result(result: dict[str, Any]) -> list[tuple[str, str]]:
     elif result.get("model_route"):
         lines.append((f"Model: {result['model_route']}", "muted"))
 
+    model_cost = result.get("model_cost")
+
+    if isinstance(model_cost, dict) and model_cost.get("text"):
+        lines.append((f"Model cost: {model_cost['text']}", "muted"))
+
     for name, value in (result.get("fields") or {}).items():
         lines.append((f"Field {name}: {value}", ""))
 

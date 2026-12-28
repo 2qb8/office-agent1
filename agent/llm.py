@@ -102,6 +102,11 @@ class OpenAICompatibleLLM(LLM):
             retry_max_seconds,
         )
 
+        # Filled from the provider response after each successful call so the
+        # cost tracker can use real token counts when the provider sends them.
+        self.last_usage: dict[str, Any] | None = None
+        self.last_model: str | None = None
+
     def generate(
         self,
         prompt: str | list[dict[str, str]],
@@ -128,6 +133,9 @@ class OpenAICompatibleLLM(LLM):
         for fallback in self.fallback_models:
             if fallback and fallback not in models:
                 models.append(fallback)
+
+        self.last_usage = None
+        self.last_model = None
 
         errors: list[str] = []
         failures: list[LLMError] = []
@@ -279,6 +287,10 @@ class OpenAICompatibleLLM(LLM):
                         raise ValueError(
                             "Empty model response"
                         )
+
+                    usage = data.get("usage")
+                    self.last_usage = usage if isinstance(usage, dict) else None
+                    self.last_model = model
 
                     return content
 

@@ -1032,6 +1032,38 @@ class RecipeResultTests(unittest.TestCase):
         self.assertIn("    no console output", text_lines)
         self.assertIn("[MISSING] compile exit code", text_lines)
 
+    def test_a_recipe_result_shows_a_free_model_cost_line(self):
+        result = {
+            "ok": True,
+            "status": "ok",
+            "recipe": "xlsx_data_task",
+            "model_route": "bundled",
+            "model_cost": {"text": "free (bundled Qwen 3B, 3 calls)"},
+        }
+
+        lines = [
+            line for line, _ in ui.describe_recipe_result(result)
+        ]
+
+        self.assertIn(
+            "Model cost: free (bundled Qwen 3B, 3 calls)", lines
+        )
+
+    def test_a_recipe_result_shows_a_paid_model_cost_line(self):
+        result = {
+            "ok": True,
+            "status": "ok",
+            "recipe": "docx_edit_format",
+            "model_route": "injected",
+            "model_cost": {"text": "about $0.0007 (2 calls)"},
+        }
+
+        lines = [
+            line for line, _ in ui.describe_recipe_result(result)
+        ]
+
+        self.assertIn("Model cost: about $0.0007 (2 calls)", lines)
+
     def test_a_stopped_recipe_result_shows_the_reason(self):
         result = {
             "ok": False,
