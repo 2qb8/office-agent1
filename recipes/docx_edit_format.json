@@ -1,8 +1,8 @@
 {
   "name": "docx_edit_format",
   "title": "Edit and format an existing DOCX",
-  "description": "Copy an input DOCX into output and apply deterministic Word steps: replace placeholders, append content or change metadata.",
-  "when_it_fits": "The input is an existing Word document the user wants changed or formatted, such as replacing placeholders, adding a paragraph or setting metadata.",
+  "description": "Copy an input DOCX into output and apply deterministic Word edits: text replacements, header and footer text, page numbers, images with captions, table edits, formatting and a table of contents.",
+  "when_it_fits": "The input is an existing Word document the user wants changed or formatted, such as replacing placeholders, editing a header or a table, adding an image, or setting fonts, margins, alignment, captions and a table of contents.",
   "required_inputs": [
     {
       "name": "document",
@@ -25,25 +25,101 @@
         "minLength": 1,
         "pattern": "^output/.+\\.docx$"
       },
-      "steps": {
+      "replacements": {
+        "type": "object",
+        "additionalProperties": { "type": "string" },
+        "description": "Old text to new text. Each old text must exist in the document."
+      },
+      "header": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Header and footer edits for the first section.",
+        "properties": {
+          "text": { "type": "string" },
+          "footer": { "type": "string" },
+          "page_numbers": { "type": "boolean" }
+        }
+      },
+      "images": {
         "type": "array",
         "items": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["tool", "action"],
+          "required": ["path"],
           "properties": {
-            "id": { "type": "string", "minLength": 1 },
-            "description": { "type": "string" },
-            "tool": { "type": "string", "enum": ["word", "text", "table", "filesystem"] },
-            "action": { "type": "string", "minLength": 1 },
-            "arguments": { "type": "object" },
-            "depends_on": {
-              "type": "array",
-              "items": { "type": "string" }
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^inputs/.+\\.(png|jpg|jpeg|gif|bmp)$"
+            },
+            "caption": { "type": "string" },
+            "width_inches": {
+              "type": "number",
+              "minimum": 0.5,
+              "maximum": 10
             }
           }
         }
       },
+      "tables": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action"],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": ["set_cell", "append_row", "add"]
+            },
+            "table": { "type": "integer", "minimum": 1 },
+            "row": { "type": "integer", "minimum": 1 },
+            "column": { "type": "integer", "minimum": 1 },
+            "text": { "type": "string" },
+            "values": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "headers": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": { "type": ["string", "number"] }
+              }
+            },
+            "caption": { "type": "string" },
+            "bold_header": { "type": "boolean" }
+          }
+        }
+      },
+      "formatting": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "font": { "type": "string", "minLength": 1 },
+          "size": { "type": "number", "minimum": 1, "maximum": 72 },
+          "line_spacing": { "type": "number", "minimum": 0.5, "maximum": 3 },
+          "alignment": {
+            "type": "string",
+            "enum": ["left", "center", "right", "justify"]
+          },
+          "margins_cm": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "left": { "type": "number", "minimum": 0, "maximum": 10 },
+              "right": { "type": "number", "minimum": 0, "maximum": 10 },
+              "top": { "type": "number", "minimum": 0, "maximum": 10 },
+              "bottom": { "type": "number", "minimum": 0, "maximum": 10 }
+            }
+          }
+        }
+      },
+      "toc": { "type": "boolean" },
       "text_fields": {
         "type": "object",
         "additionalProperties": false,
@@ -68,14 +144,13 @@
   "build_steps": [
     {
       "id": "copy_input",
-      "description": "Copy the input DOCX into output so the input stays unchanged",
-      "tool": "filesystem",
-      "action": "work_on_copy"
+      "description": "Open the input DOCX and work on a copy written to output",
+      "engine": "report_engine.build_docx_edit"
     },
     {
-      "id": "run_steps",
-      "description": "Run the Word steps on the output copy",
-      "engine": "tool_steps"
+      "id": "apply_edits",
+      "description": "Apply requested replacements, table edits, formatting, header and footer text, images, tables and TOC",
+      "engine": "report_engine.build_docx_edit"
     },
     {
       "id": "stamp_metadata",
@@ -84,18 +159,26 @@
     },
     {
       "id": "check_result",
-      "description": "Check the output exists, carries the expected metadata and matches the spec",
+      "description": "Check the requested edits, formatting, preserved content, captions and metadata",
       "engine": "report_engine.check"
     }
   ],
-  "checks": ["spec_match", "metadata", "evidence"],
+  "checks": [
+    "spec_match",
+    "edits",
+    "formatting",
+    "preservation",
+    "caption_numbering",
+    "metadata",
+    "evidence"
+  ],
   "fields": [
     {
       "name": "summary",
       "description": "One short sentence saying what the edit changed.",
       "word_limit": 40,
       "required": false,
-      "sources": ["input_profile", "steps"]
+      "sources": ["input_profile", "edits"]
     }
   ],
   "prompt_version": {
@@ -107,19 +190,49 @@
   "example_spec": {
     "source": "inputs/document.docx",
     "output": "output/edited.docx",
-    "steps": [
+    "replacements": {
+      "{{name}}": "Иван"
+    },
+    "header": {
+      "text": "Отчёт по работе",
+      "footer": "Office Agent",
+      "page_numbers": true
+    },
+    "images": [
       {
-        "id": "edit",
-        "tool": "word",
-        "action": "replace_text",
-        "arguments": {
-          "path": "output/edited.docx",
-          "replacements": {
-            "{{name}}": "Иван"
-          }
-        }
+        "path": "inputs/picture.png",
+        "caption": "Схема работы",
+        "width_inches": 5
       }
     ],
+    "tables": [
+      {
+        "action": "set_cell",
+        "table": 1,
+        "row": 2,
+        "column": 1,
+        "text": "Обновлено"
+      },
+      {
+        "action": "add",
+        "headers": ["Поле", "Значение"],
+        "rows": [["Итог", "100"]],
+        "caption": "Итоги"
+      }
+    ],
+    "formatting": {
+      "font": "Times New Roman",
+      "size": 14,
+      "line_spacing": 1.5,
+      "alignment": "justify",
+      "margins_cm": {
+        "left": 3,
+        "right": 1.5,
+        "top": 2,
+        "bottom": 2
+      }
+    },
+    "toc": true,
     "text_fields": {
       "summary": ""
     },

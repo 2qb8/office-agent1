@@ -107,7 +107,13 @@
           "caption_numbering",
           "metadata",
           "layout",
-          "evidence"
+          "evidence",
+          "edits",
+          "formatting",
+          "preservation",
+          "sheets",
+          "cells",
+          "formulas"
         ]
       }
     },

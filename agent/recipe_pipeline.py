@@ -239,6 +239,20 @@ def validate_spec_paths(recipe: Recipe, spec: dict[str, Any], job: Path) -> None
         under="output",
     )
 
+    if recipe.name == "docx_edit_format":
+        for index, image in enumerate(spec.get("images") or [], start=1):
+            image_path = _resolve_in_job(
+                job,
+                image.get("path"),
+                f"images[{index}] path",
+                under="inputs",
+            )
+
+            if not image_path.is_file():
+                raise RecipeError(
+                    f"images[{index}] file not found: {image.get('path')}"
+                )
+
     for index, step in enumerate(spec.get("steps") or [], start=1):
         step_id = str(step.get("id") or f"step_{index}")
         tool = str(step.get("tool") or "")
@@ -1194,6 +1208,184 @@ def _copy_input(source: Path, output: Path) -> None:
         shutil.copyfile(source, output)
 
 
+def _tool_build_failure(exc: Exception) -> dict[str, Any]:
+    message = f"build failed: {exc}"
+
+    return {
+        "ok": False,
+        "stopped": True,
+        "status": "stopped",
+        "error": message,
+        "failures": [message],
+    }
+
+
+def _finish_tool_recipe(
+    recipe: Recipe,
+    spec: dict[str, Any],
+    brief: str,
+    llm: Any,
+    filled_fields: dict[str, str] | None,
+    profile: dict[str, Any],
+    built: dict[str, Any],
+    step_summaries: list[dict[str, Any]],
+    evidence_block: dict[str, Any],
+) -> dict[str, Any]:
+    evidence: dict[str, Any] = {
+        "files": [{"path": built["path"]}],
+        "steps": step_summaries,
+        "extracts": "",
+    }
+    evidence.update(evidence_block)
+    extracts = _extracts_for_field(
+        "summary",
+        None,
+        evidence,
+        profile,
+        step_summaries,
+    )
+    language = detect_language(brief)
+    filled, field_results = _fill_fields(
+        recipe,
+        spec,
+        brief,
+        language,
+        {"summary": extracts},
+        llm,
+        filled_fields,
+        None,
+    )
+    evidence["extracts"] = extracts
+
+    return {
+        "ok": True,
+        "build": {
+            "path": built["path"],
+            "size_bytes": built["size_bytes"],
+            "steps": len(step_summaries),
+        },
+        "output": built["path"],
+        "inner_spec": None,
+        "evidence": evidence,
+        "fields": filled,
+        "field_results": field_results,
+        "assignment": None,
+    }
+
+
+def _build_docx_recipe(
+    recipe: Recipe,
+    spec: dict[str, Any],
+    job: Path,
+    brief: str,
+    llm: Any,
+    filled_fields: dict[str, str] | None,
+    profile: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        built = report_engine.build_docx_edit(spec, Path(job).resolve())
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        return _tool_build_failure(exc)
+
+    applied = built.get("applied") or {}
+    message = (
+        f"Edited {Path(built['path']).name}: "
+        f"{applied.get('replacements', 0)} replacement(s), "
+        f"{applied.get('images', 0)} image(s), "
+        f"{applied.get('table_edits', 0)} table edit(s)"
+        + (", table of contents added" if applied.get("toc") else "")
+    )
+    step_summaries = [
+        {
+            "id": "edits",
+            "tool": "word",
+            "action": "edit",
+            "message": message,
+            "data": {
+                "path": built["path"],
+                "size_bytes": built["size_bytes"],
+                "replacements": applied.get("replacements", 0),
+                "images": applied.get("images", 0),
+                "table_edits": applied.get("table_edits", 0),
+            },
+        }
+    ]
+
+    return _finish_tool_recipe(
+        recipe,
+        spec,
+        brief,
+        llm,
+        filled_fields,
+        profile,
+        built,
+        step_summaries,
+        {
+            "document": {
+                "source_paragraphs": built["source_paragraphs"],
+                "source_shapes": built["source_shapes"],
+            }
+        },
+    )
+
+
+def _build_xlsx_recipe(
+    recipe: Recipe,
+    spec: dict[str, Any],
+    job: Path,
+    brief: str,
+    llm: Any,
+    filled_fields: dict[str, str] | None,
+    profile: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        built = report_engine.build_xlsx_task(spec, Path(job).resolve())
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        return _tool_build_failure(exc)
+
+    message = (
+        f"Wrote {Path(built['path']).name}: "
+        f"{len(built['sheets'])} sheet(s), {built['row_count']} row(s), "
+        f"{built['formula_count']} formula(s)"
+    )
+    step_summaries = [
+        {
+            "id": "workbook",
+            "tool": "excel",
+            "action": "build",
+            "message": message,
+            "data": {
+                "path": built["path"],
+                "size_bytes": built["size_bytes"],
+                "sheets": built["sheets"],
+                "rows": built.get("rows") or [],
+                "row_count": built["row_count"],
+                "column_count": built["column_count"],
+                "formula_count": built["formula_count"],
+            },
+        }
+    ]
+
+    return _finish_tool_recipe(
+        recipe,
+        spec,
+        brief,
+        llm,
+        filled_fields,
+        profile,
+        built,
+        step_summaries,
+        {
+            "xlsx": {
+                "sheets": built["sheets"],
+                "cells": built["cells"],
+                "headers": built["headers"],
+                "widths": built["widths"],
+            }
+        },
+    )
+
+
 def build_tool_recipe(
     recipe: Recipe,
     spec: dict[str, Any],
@@ -1204,6 +1396,16 @@ def build_tool_recipe(
     profile: dict[str, Any],
 ) -> dict[str, Any]:
     """Run deterministic tool steps from the spec and stamp the metadata."""
+
+    if recipe.name == "docx_edit_format":
+        return _build_docx_recipe(
+            recipe, spec, job, brief, llm, filled_fields, profile
+        )
+
+    if recipe.name == "xlsx_data_task":
+        return _build_xlsx_recipe(
+            recipe, spec, job, brief, llm, filled_fields, profile
+        )
 
     job = Path(job).resolve()
     source_path = (
@@ -1288,6 +1490,11 @@ def build_tool_recipe(
                         "rows",
                         "path",
                         "size_bytes",
+                        "sheets",
+                        "formula_count",
+                        "replacements",
+                        "images",
+                        "table_edits",
                     }
                 },
             }

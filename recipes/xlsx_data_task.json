@@ -1,8 +1,8 @@
 {
   "name": "xlsx_data_task",
   "title": "Data task from XLSX or CSV",
-  "description": "Read tabular data, apply deterministic table steps and write the result as XLSX or a short DOCX note.",
-  "when_it_fits": "The input is an XLSX or CSV data file and the user wants a filtered, sorted, grouped or summarized result written to XLSX or DOCX.",
+  "description": "Read an XLSX, CSV or TSV source and build or edit a workbook in output with real values, real formulas, header formatting and metadata.",
+  "when_it_fits": "The input is an XLSX, CSV or TSV data file and the user wants a built or edited workbook with values, SUM or other formulas, formatted headers and named sheets.",
   "required_inputs": [
     {
       "name": "data",
@@ -23,23 +23,66 @@
       "output": {
         "type": "string",
         "minLength": 1,
-        "pattern": "^output/.+\\.(xlsx|docx)$"
+        "pattern": "^output/.+\\.xlsx$"
       },
-      "steps": {
+      "source_sheet": { "type": "string", "minLength": 1 },
+      "mode": {
+        "type": "string",
+        "enum": ["build", "edit"],
+        "description": "build makes a new workbook; edit starts from a copy of the source workbook or CSV data."
+      },
+      "rename_sheets": {
+        "type": "object",
+        "additionalProperties": { "type": "string", "minLength": 1 }
+      },
+      "sheets": {
         "type": "array",
         "items": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["tool", "action"],
+          "required": ["name"],
           "properties": {
-            "id": { "type": "string", "minLength": 1 },
-            "description": { "type": "string" },
-            "tool": { "type": "string", "enum": ["excel", "table", "text", "word", "filesystem"] },
-            "action": { "type": "string", "minLength": 1 },
-            "arguments": { "type": "object" },
-            "depends_on": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 31 },
+            "action": {
+              "type": "string",
+              "enum": ["create", "replace", "update"]
+            },
+            "headers": {
               "type": "array",
               "items": { "type": "string" }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": { "type": ["string", "number", "boolean"] }
+              }
+            },
+            "cells": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["cell", "value"],
+                "properties": {
+                  "cell": {
+                    "type": "string",
+                    "pattern": "^[A-Z]{1,3}[1-9][0-9]*$"
+                  },
+                  "value": {
+                    "type": ["string", "number", "boolean"]
+                  }
+                }
+              }
+            },
+            "header_bold": { "type": "boolean" },
+            "column_widths": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number",
+                "minimum": 4,
+                "maximum": 100
+              }
             }
           }
         }
@@ -67,26 +110,39 @@
   },
   "build_steps": [
     {
-      "id": "run_steps",
-      "description": "Read the data and run the table steps; write results to output",
-      "engine": "tool_steps"
+      "id": "read_source",
+      "description": "Read the input XLSX, CSV or TSV and start from a copy in build or edit mode",
+      "engine": "report_engine.build_xlsx_task"
+    },
+    {
+      "id": "write_sheets",
+      "description": "Write or update sheets with values, formulas, header formatting and column widths",
+      "engine": "report_engine.build_xlsx_task"
     },
     {
       "id": "stamp_metadata",
-      "description": "Stamp the author and the Office application name into generated files",
+      "description": "Stamp the author and the Excel application name into the workbook",
       "engine": "report_engine.stamp"
     },
     {
       "id": "check_result",
-      "description": "Check the output exists and matches the spec and evidence",
+      "description": "Check sheet names, cells, formulas, formatting, metadata and evidence",
       "engine": "report_engine.check"
     }
   ],
-  "checks": ["metadata", "evidence"],
+  "checks": [
+    "spec_match",
+    "sheets",
+    "cells",
+    "formulas",
+    "formatting",
+    "metadata",
+    "evidence"
+  ],
   "fields": [
     {
       "name": "summary",
-      "description": "One short sentence with the real row count and key result from the steps.",
+      "description": "One short sentence with the real sheet or row count and key result from the workbook.",
       "word_limit": 40,
       "required": false,
       "sources": ["step_results"]
@@ -99,43 +155,27 @@
     "repair": "v1"
   },
   "example_spec": {
-    "source": "inputs/sales.xlsx",
+    "source": "inputs/sales.csv",
     "output": "output/summary.xlsx",
-    "steps": [
+    "source_sheet": "Data",
+    "mode": "build",
+    "rename_sheets": {},
+    "sheets": [
       {
-        "id": "read",
-        "tool": "excel",
-        "action": "read_table",
-        "arguments": {
-          "path": "inputs/sales.xlsx",
-          "sheet": "Sales"
-        }
-      },
-      {
-        "id": "totals",
-        "tool": "table",
-        "action": "aggregate",
-        "arguments": {
-          "headers": "$read.headers",
-          "rows": "$read.rows",
-          "column": "Revenue",
-          "op": "sum",
-          "group_by": "Region"
-        }
-      },
-      {
-        "id": "write",
-        "tool": "excel",
-        "action": "create_workbook",
-        "arguments": {
-          "output_path": "output/summary.xlsx",
-          "sheets": [
-            {
-              "name": "Summary",
-              "headers": "$totals.headers",
-              "rows": "$totals.rows"
-            }
-          ]
+        "name": "Summary",
+        "action": "create",
+        "headers": ["Region", "Revenue", "Share"],
+        "rows": [
+          ["North", 100, "=B2/B4"],
+          ["South", 50, "=B3/B4"],
+          ["Total", "=SUM(B2:B3)", "=SUM(C2:C3)"]
+        ],
+        "cells": [],
+        "header_bold": true,
+        "column_widths": {
+          "A": 16,
+          "B": 12,
+          "C": 12
         }
       }
     ],

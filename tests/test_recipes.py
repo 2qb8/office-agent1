@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -11,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from docx import Document
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from agent import field_writer, prompts, report_engine, router
 from agent.models import ToolResult
@@ -36,6 +37,11 @@ from agent.recipes import (
 )
 from run import main
 
+
+PNG_BYTES = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8"
+    "z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
 
 HELLO_CODE = (
     "public class Hello {\n"
@@ -270,14 +276,33 @@ class RecipeTests(unittest.TestCase):
             problems,
         )
 
-    def test_docx_edit_recipe_limits_tools_to_word_side(self):
+    def test_docx_edit_spec_rejects_outside_paths_and_unknown_fields(self):
         recipe = load_recipe("docx_edit_format")
         spec = json.loads(json.dumps(recipe.example_spec))
-        spec["steps"][0]["tool"] = "excel"
+        spec["source"] = "other/doc.docx"
+        spec["images"][0]["path"] = "output/picture.png"
+        spec["steps"] = []
 
         problems = validate_spec(recipe, spec)
+        joined = "\n".join(problems)
 
-        self.assertTrue(any("$.steps[0].tool" in item for item in problems), problems)
+        self.assertIn("$.source", joined)
+        self.assertIn("$.images[0].path", joined)
+        self.assertIn("unknown field 'steps'", joined)
+
+    def test_xlsx_spec_rejects_docx_output_and_bad_cell_address(self):
+        recipe = load_recipe("xlsx_data_task")
+        spec = json.loads(json.dumps(recipe.example_spec))
+        spec["output"] = "output/note.docx"
+        spec["sheets"][0]["cells"] = [{"cell": "bad", "value": 1}]
+        spec["sheets"][0]["invented"] = True
+
+        problems = validate_spec(recipe, spec)
+        joined = "\n".join(problems)
+
+        self.assertIn("$.output", joined)
+        self.assertIn("$.sheets[0].cells[0].cell", joined)
+        self.assertIn("unknown field 'invented'", joined)
 
     def test_recipe_summary_names_inputs(self):
         summary = recipe_summary(load_recipe("lab_report_from_methodic"))
@@ -1248,149 +1273,307 @@ class ToolRecipeTests(unittest.TestCase):
     def tearDown(self):
         self._temp.cleanup()
 
-    def test_docx_edit_recipe_edits_a_copy_and_stamps_metadata(self):
+    def _make_image(self) -> Path:
+        image = self.job / "inputs" / "picture.png"
+        image.write_bytes(PNG_BYTES)
+        return image
+
+    def test_docx_edit_recipe_applies_all_requested_edits_and_checks(self):
         source = self.job / "inputs" / "doc.docx"
         document = Document()
         document.add_paragraph("Привет, {{name}}!")
+        document.add_paragraph("Постоянный текст")
+        table = document.add_table(rows=2, cols=2)
+        table.cell(0, 0).text = "Поле"
+        table.cell(0, 1).text = "Значение"
+        table.cell(1, 0).text = "Старое"
+        table.cell(1, 1).text = "1"
         document.save(source)
+        before = source.read_bytes()
+        self._make_image()
 
         spec = {
             "source": "inputs/doc.docx",
             "output": "output/edited.docx",
-            "steps": [
+            "replacements": {"{{name}}": "Иван"},
+            "header": {
+                "text": "Отчёт",
+                "footer": "Office Agent",
+                "page_numbers": True,
+            },
+            "images": [
                 {
-                    "id": "edit",
-                    "tool": "word",
-                    "action": "replace_text",
-                    "arguments": {
-                        "path": "output/edited.docx",
-                        "replacements": {"{{name}}": "Иван"},
-                    },
+                    "path": "inputs/picture.png",
+                    "caption": "Схема",
+                    "width_inches": 2,
                 }
             ],
+            "tables": [
+                {
+                    "action": "set_cell",
+                    "table": 1,
+                    "row": 2,
+                    "column": 1,
+                    "text": "Новое",
+                },
+                {
+                    "action": "append_row",
+                    "table": 1,
+                    "values": ["Итог", "100"],
+                },
+                {
+                    "action": "add",
+                    "headers": ["Поле", "Значение"],
+                    "rows": [["Итог", "100"]],
+                    "caption": "Итоги",
+                },
+            ],
+            "formatting": {
+                "font": "Times New Roman",
+                "size": 14,
+                "line_spacing": 1.5,
+                "alignment": "justify",
+                "margins_cm": {
+                    "left": 3,
+                    "right": 1.5,
+                    "top": 2,
+                    "bottom": 2,
+                },
+            },
+            "toc": True,
             "text_fields": {"summary": ""},
         }
+        field_text = "Документ отредактирован, добавлены рисунок и таблица."
         llm = ScriptedLLM(
             recipe="docx_edit_format",
             spec=spec,
-            field_text="Имя заменено на Иван.",
+            field_text=field_text,
         )
         result = run_recipe_job(
             self.job,
-            brief="Заменить имя в документе",
+            brief="Отредактировать документ",
             recipe="docx_edit_format",
             llm=llm,
         )
 
         self.assertTrue(result["ok"], result.get("failures"))
         self.assertTrue(result["checked"])
+        self.assertEqual(result["repair_rounds"], 0)
         self.assertEqual(result["recipe"], "docx_edit_format")
 
         output = Path(result["output"])
         self.assertTrue(output.is_file())
+        self.assertEqual(source.read_bytes(), before)
 
-        edited = "\n".join(
-            p.text for p in Document(output).paragraphs if p.text.strip()
-        )
-        original = "\n".join(
-            p.text for p in Document(source).paragraphs if p.text.strip()
-        )
+        edited = Document(output)
+        paragraphs = [p.text for p in edited.paragraphs]
 
-        self.assertEqual(edited, "Привет, Иван!")
-        self.assertEqual(original, "Привет, {{name}}!")
+        self.assertEqual(paragraphs[0], "Привет, Иван!")
+        self.assertEqual(paragraphs[1], "Постоянный текст")
+        self.assertEqual(edited.tables[0].cell(1, 0).text, "Новое")
+        self.assertEqual(
+            [cell.text for cell in edited.tables[0].rows[-1].cells],
+            ["Итог", "100"],
+        )
+        self.assertEqual(
+            [cell.text for cell in edited.tables[1].rows[0].cells],
+            ["Поле", "Значение"],
+        )
+        self.assertEqual(
+            [cell.text for cell in edited.tables[1].rows[1].cells],
+            ["Итог", "100"],
+        )
+        self.assertTrue(
+            any(
+                line.startswith("Рисунок 1.") and "Схема" in line
+                for line in paragraphs
+            ),
+            paragraphs,
+        )
+        self.assertTrue(
+            any(
+                line.startswith("Таблица 1 —") and "Итоги" in line
+                for line in paragraphs
+            ),
+            paragraphs,
+        )
+        self.assertIn("Содержание", paragraphs)
+        self.assertIn("TOC \\o", edited.element.body.xml)
+        self.assertEqual(len(edited.inline_shapes), 1)
+
+        section = edited.sections[0]
+        self.assertIn(
+            "Отчёт",
+            "\n".join(p.text for p in section.header.paragraphs),
+        )
+        self.assertIn(
+            "Office Agent",
+            "\n".join(p.text for p in section.footer.paragraphs),
+        )
+        self.assertIn("PAGE", section.footer._element.xml)
+
+        normal = edited.styles["Normal"]
+        self.assertEqual(normal.font.name, "Times New Roman")
+        self.assertAlmostEqual(normal.font.size.pt, 14.0, places=1)
+        self.assertEqual(normal.paragraph_format.line_spacing, 1.5)
+        self.assertAlmostEqual(section.left_margin.cm, 3.0, places=1)
+        self.assertAlmostEqual(section.right_margin.cm, 1.5, places=1)
+        self.assertAlmostEqual(section.top_margin.cm, 2.0, places=1)
+        self.assertAlmostEqual(section.bottom_margin.cm, 2.0, places=1)
 
         metadata = report_engine.read_office_metadata(output)
         self.assertEqual(metadata["author"], "sandseed")
+        self.assertEqual(metadata["last_modified_by"], "sandseed")
         self.assertEqual(metadata["application"], "Microsoft Office Word")
-        self.assertEqual(result["fields"]["summary"], "Имя заменено на Иван.")
+        self.assertEqual(result["fields"]["summary"], field_text)
 
-    def test_unsafe_step_path_cannot_modify_inputs(self):
+    def test_docx_edit_stops_when_requested_text_is_missing(self):
         source = self.job / "inputs" / "doc.docx"
         document = Document()
-        document.add_paragraph("{{name}}")
+        document.add_paragraph("Привет")
         document.save(source)
 
         spec = {
             "source": "inputs/doc.docx",
             "output": "output/edited.docx",
-            "steps": [
-                {
-                    "id": "edit",
-                    "tool": "word",
-                    "action": "replace_text",
-                    "arguments": {
-                        "path": "inputs/doc.docx",
-                        "replacements": {"{{name}}": "X"},
-                    },
-                }
-            ],
+            "replacements": {"{{missing}}": "X"},
             "text_fields": {"summary": ""},
         }
+        result = run_recipe_job(
+            self.job,
+            brief="Заменить текст",
+            recipe="docx_edit_format",
+            llm=ScriptedLLM(recipe="docx_edit_format", spec=spec),
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "stopped")
+        self.assertIn("replacement text was not found", result["error"])
+        self.assertFalse((self.job / "output" / "edited.docx").exists())
+
+    def test_docx_edit_checks_detect_formatting_and_unrequested_changes(self):
+        source = self.job / "inputs" / "doc.docx"
+        document = Document()
+        document.add_paragraph("Оригинал")
+        document.save(source)
+
+        spec = {
+            "source": "inputs/doc.docx",
+            "output": "output/edited.docx",
+            "text_fields": {"summary": ""},
+        }
+        built = report_engine.build_docx_edit(spec, self.job)
+        path = Path(built["path"])
+        evidence = {
+            "document": {
+                "source_paragraphs": built["source_paragraphs"],
+                "source_shapes": built["source_shapes"],
+            }
+        }
+
+        problems = report_engine._check_docx_formatting(
+            {"formatting": {"font": "Arial"}}, path
+        )
+
+        self.assertTrue(
+            any("body font" in item for item in problems), problems
+        )
+        self.assertEqual(
+            report_engine._check_docx_preservation(spec, path, evidence), []
+        )
+
+        changed = Document(path)
+        changed.paragraphs[0].text = "Изменено"
+        changed.save(path)
+
+        problems = report_engine._check_docx_preservation(
+            spec, path, evidence
+        )
+
+        self.assertTrue(
+            any("source paragraph 1 changed" in item for item in problems),
+            problems,
+        )
+
+    def test_docx_edit_paths_must_stay_in_inputs_and_output(self):
+        source = self.job / "inputs" / "doc.docx"
+        document = Document()
+        document.add_paragraph("{{name}}")
+        document.save(source)
+        before = source.read_bytes()
 
         recipe = load_recipe("docx_edit_format")
 
         with self.assertRaises(RecipeError):
-            validate_spec_paths(recipe, spec, self.job)
+            validate_spec_paths(
+                recipe,
+                {
+                    "source": "inputs/doc.docx",
+                    "output": "inputs/doc.docx",
+                },
+                self.job,
+            )
 
+        with self.assertRaises(RecipeError):
+            validate_spec_paths(
+                recipe,
+                {
+                    "source": "inputs/doc.docx",
+                    "output": "output/edited.docx",
+                    "images": [{"path": "inputs/missing.png"}],
+                },
+                self.job,
+            )
+
+        self.assertEqual(source.read_bytes(), before)
         self.assertIn(
             "{{name}}",
             Document(source).paragraphs[0].text,
         )
 
-    def test_xlsx_data_recipe_builds_workbook_and_stamps_metadata(self):
-        source = self.job / "inputs" / "sales.xlsx"
-        workbook = Workbook()
-        sheet = workbook.active
-        sheet.title = "Sales"
-        sheet.append(["Region", "Revenue"])
-        sheet.append(["North", 100])
-        sheet.append(["South", 50])
-        workbook.save(source)
+    def test_xlsx_data_recipe_builds_from_csv_with_formulas_and_metadata(self):
+        source = self.job / "inputs" / "sales.csv"
+        source.write_text(
+            "Region,Revenue\nNorth,100\nSouth,50\n", encoding="utf-8"
+        )
+        before = source.read_bytes()
 
         spec = {
-            "source": "inputs/sales.xlsx",
+            "source": "inputs/sales.csv",
             "output": "output/summary.xlsx",
-            "steps": [
+            "mode": "build",
+            "source_sheet": "Data",
+            "sheets": [
                 {
-                    "id": "read",
-                    "tool": "excel",
-                    "action": "read_table",
-                    "arguments": {"path": "inputs/sales.xlsx", "sheet": "Sales"},
+                    "name": "Data",
+                    "action": "create",
+                    "headers": ["Region", "Revenue"],
+                    "rows": [["North", 100], ["South", 50]],
+                    "header_bold": True,
+                    "column_widths": {"A": 16, "B": 12},
                 },
                 {
-                    "id": "totals",
-                    "tool": "table",
-                    "action": "aggregate",
-                    "arguments": {
-                        "headers": "$read.headers",
-                        "rows": "$read.rows",
-                        "column": "Revenue",
-                        "op": "sum",
-                        "group_by": "Region",
-                    },
-                },
-                {
-                    "id": "write",
-                    "tool": "excel",
-                    "action": "create_workbook",
-                    "arguments": {
-                        "output_path": "output/summary.xlsx",
-                        "sheets": [
-                            {
-                                "name": "Summary",
-                                "headers": "$totals.headers",
-                                "rows": "$totals.rows",
-                            }
-                        ],
-                    },
+                    "name": "Summary",
+                    "action": "create",
+                    "headers": ["Metric", "Value"],
+                    "rows": [
+                        ["Total", "=SUM(Data!B2:B3)"],
+                        ["Average", "=AVERAGE(Data!B2:B3)"],
+                    ],
+                    "cells": [
+                        {"cell": "D1", "value": "=COUNTA(Data!A2:A3)"}
+                    ],
+                    "header_bold": True,
+                    "column_widths": {"A": 16, "B": 12},
                 },
             ],
             "text_fields": {"summary": ""},
         }
+        field_text = "Книга содержит 2 листа, 4 строки и 3 формулы."
         llm = ScriptedLLM(
             recipe="xlsx_data_task",
             spec=spec,
-            field_text="Сумма по региону North: 100.",
+            field_text=field_text,
         )
         result = run_recipe_job(
             self.job,
@@ -1400,18 +1583,272 @@ class ToolRecipeTests(unittest.TestCase):
         )
 
         self.assertTrue(result["ok"], result.get("failures"))
+        self.assertTrue(result["checked"])
+        self.assertEqual(result["repair_rounds"], 0)
         self.assertEqual(result["recipe"], "xlsx_data_task")
+        self.assertEqual(source.read_bytes(), before)
 
         output = Path(result["output"])
         self.assertTrue(output.is_file())
 
+        workbook = load_workbook(output, data_only=False)
+        self.assertEqual(workbook.sheetnames, ["Data", "Summary"])
+        self.assertEqual(workbook["Data"]["A1"].value, "Region")
+        self.assertEqual(workbook["Data"]["B2"].value, 100)
+        self.assertEqual(workbook["Data"]["B3"].value, 50)
+        self.assertTrue(workbook["Data"]["A1"].font.bold)
+        self.assertEqual(workbook["Data"]["A1"].fill.fill_type, "solid")
+        self.assertAlmostEqual(
+            workbook["Data"].column_dimensions["A"].width, 16, places=1
+        )
+
+        total = workbook["Summary"]["B2"]
+        self.assertEqual(total.value, "=SUM(Data!B2:B3)")
+        self.assertEqual(total.data_type, "f")
+        self.assertEqual(
+            workbook["Summary"]["B3"].value, "=AVERAGE(Data!B2:B3)"
+        )
+        self.assertEqual(workbook["Summary"]["B3"].data_type, "f")
+        self.assertEqual(
+            workbook["Summary"]["D1"].value, "=COUNTA(Data!A2:A3)"
+        )
+        self.assertEqual(workbook["Summary"]["D1"].data_type, "f")
+        workbook.close()
+
         metadata = report_engine.read_office_metadata(output)
         self.assertEqual(metadata["author"], "sandseed")
-        self.assertEqual(
-            metadata["last_modified_by"], "sandseed"
-        )
+        self.assertEqual(metadata["last_modified_by"], "sandseed")
         self.assertEqual(metadata["application"], "Microsoft Office Excel")
-        self.assertEqual(result["fields"]["summary"], "Сумма по региону North: 100.")
+        self.assertEqual(result["fields"]["summary"], field_text)
+
+    def test_xlsx_edit_copies_source_renames_updates_and_adds_rows(self):
+        source = self.job / "inputs" / "book.xlsx"
+        workbook = Workbook()
+        sales = workbook.active
+        sales.title = "Sales"
+        sales.append(["Region", "Revenue"])
+        sales.append(["North", 100])
+        sales.append(["South", 50])
+        notes = workbook.create_sheet("Notes")
+        notes.append(["Keep me"])
+        workbook.save(source)
+        before = source.read_bytes()
+
+        spec = {
+            "source": "inputs/book.xlsx",
+            "output": "output/book_edited.xlsx",
+            "mode": "edit",
+            "rename_sheets": {"Sales": "Data"},
+            "sheets": [
+                {
+                    "name": "Data",
+                    "action": "update",
+                    "cells": [
+                        {"cell": "C1", "value": "Double"},
+                        {"cell": "C2", "value": "=B2*2"},
+                    ],
+                    "rows": [["West", 75]],
+                    "header_bold": True,
+                },
+                {
+                    "name": "Totals",
+                    "action": "create",
+                    "headers": ["Metric", "Value"],
+                    "rows": [
+                        ["Total", "=SUM(Data!B2:B4)"],
+                        ["Double total", "=SUM(Data!C2:C4)"],
+                    ],
+                    "header_bold": True,
+                    "column_widths": {"A": 18, "B": 12},
+                },
+            ],
+            "text_fields": {"summary": ""},
+        }
+        field_text = "Книга обновлена: 3 листа, 3 строки и 3 формулы."
+        llm = ScriptedLLM(
+            recipe="xlsx_data_task",
+            spec=spec,
+            field_text=field_text,
+        )
+        result = run_recipe_job(
+            self.job,
+            brief="Обновить книгу продаж",
+            recipe="xlsx_data_task",
+            llm=llm,
+        )
+
+        self.assertTrue(result["ok"], result.get("failures"))
+        self.assertTrue(result["checked"])
+        self.assertEqual(result["recipe"], "xlsx_data_task")
+        self.assertEqual(source.read_bytes(), before)
+
+        output = Path(result["output"])
+        edited = load_workbook(output, data_only=False)
+
+        self.assertEqual(edited.sheetnames, ["Data", "Notes", "Totals"])
+        self.assertEqual(edited["Data"]["A2"].value, "North")
+        self.assertEqual(edited["Data"]["B2"].value, 100)
+        self.assertEqual(edited["Data"]["C1"].value, "Double")
+        self.assertEqual(edited["Data"]["C2"].value, "=B2*2")
+        self.assertEqual(edited["Data"]["C2"].data_type, "f")
+        self.assertEqual(edited["Data"]["A4"].value, "West")
+        self.assertEqual(edited["Data"]["B4"].value, 75)
+        self.assertTrue(edited["Data"]["A1"].font.bold)
+        self.assertEqual(edited["Notes"]["A1"].value, "Keep me")
+        self.assertEqual(edited["Totals"]["B2"].value, "=SUM(Data!B2:B4)")
+        self.assertEqual(edited["Totals"]["B2"].data_type, "f")
+        self.assertAlmostEqual(
+            edited["Totals"].column_dimensions["A"].width, 18, places=1
+        )
+        edited.close()
+
+        metadata = report_engine.read_office_metadata(output)
+        self.assertEqual(metadata["author"], "sandseed")
+        self.assertEqual(metadata["application"], "Microsoft Office Excel")
+        self.assertEqual(result["fields"]["summary"], field_text)
+
+    def test_xlsx_formula_check_rejects_precomputed_text(self):
+        (self.job / "inputs" / "sales.csv").write_text(
+            "Region,Revenue\nNorth,100\nSouth,50\n", encoding="utf-8"
+        )
+        spec = {
+            "source": "inputs/sales.csv",
+            "output": "output/summary.xlsx",
+            "mode": "build",
+            "sheets": [
+                {
+                    "name": "Summary",
+                    "action": "create",
+                    "headers": ["Region", "Revenue"],
+                    "rows": [
+                        ["North", 100],
+                        ["South", 50],
+                        ["Total", "=SUM(B2:B3)"],
+                    ],
+                    "header_bold": True,
+                }
+            ],
+            "text_fields": {"summary": ""},
+        }
+        recipe = load_recipe("xlsx_data_task")
+        built = report_engine.build_xlsx_task(spec, self.job)
+        output = Path(built["path"])
+        evidence = {
+            "files": [{"path": str(output)}],
+            "xlsx": {
+                "sheets": built["sheets"],
+                "cells": built["cells"],
+                "headers": built["headers"],
+                "widths": built["widths"],
+            },
+        }
+
+        workbook = load_workbook(output)
+        workbook["Summary"]["B4"] = 150
+        workbook.save(output)
+        workbook.close()
+
+        checked = report_engine.check_document(
+            recipe, spec, output, evidence=evidence
+        )
+
+        self.assertFalse(checked["ok"])
+        self.assertTrue(
+            any(
+                "must hold a real formula" in failure
+                for failure in checked["failures"]
+            ),
+            checked["failures"],
+        )
+
+    def test_cli_recipe_runs_both_recipes_from_cached_specs(self):
+        source = self.job / "inputs" / "doc.docx"
+        document = Document()
+        document.add_paragraph("Привет, {{name}}!")
+        document.save(source)
+        docx_spec = {
+            "source": "inputs/doc.docx",
+            "output": "output/edited.docx",
+            "replacements": {"{{name}}": "Иван"},
+            "text_fields": {"summary": ""},
+        }
+        first = run_recipe_job(
+            self.job,
+            brief="Заменить имя",
+            recipe="docx_edit_format",
+            llm=ScriptedLLM(
+                recipe="docx_edit_format",
+                spec=docx_spec,
+                field_text="Имя заменено.",
+            ),
+        )
+        self.assertTrue(first["ok"], first.get("failures"))
+
+        buffer = io.StringIO()
+
+        with redirect_stdout(buffer):
+            code = main(
+                [
+                    "recipe",
+                    str(self.job),
+                    "--recipe",
+                    "docx_edit_format",
+                    "--no-ai",
+                ]
+            )
+
+        self.assertEqual(code, 0, buffer.getvalue())
+        self.assertIn("Status: ok", buffer.getvalue())
+        self.assertIn("Recipe: docx_edit_format", buffer.getvalue())
+
+        job2 = self.root / "job2"
+        (job2 / "inputs").mkdir(parents=True)
+        (job2 / "inputs" / "sales.csv").write_text(
+            "Region,Revenue\nNorth,100\n", encoding="utf-8"
+        )
+        xlsx_spec = {
+            "source": "inputs/sales.csv",
+            "output": "output/summary.xlsx",
+            "mode": "build",
+            "sheets": [
+                {
+                    "name": "Summary",
+                    "action": "create",
+                    "headers": ["Region", "Revenue"],
+                    "rows": [["North", 100], ["Total", "=SUM(B2:B2)"]],
+                    "header_bold": True,
+                }
+            ],
+            "text_fields": {"summary": ""},
+        }
+        first = run_recipe_job(
+            job2,
+            brief="Сумма",
+            recipe="xlsx_data_task",
+            llm=ScriptedLLM(
+                recipe="xlsx_data_task",
+                spec=xlsx_spec,
+                field_text="Книга собрана.",
+            ),
+        )
+        self.assertTrue(first["ok"], first.get("failures"))
+
+        buffer = io.StringIO()
+
+        with redirect_stdout(buffer):
+            code = main(
+                [
+                    "recipe",
+                    str(job2),
+                    "--recipe",
+                    "xlsx_data_task",
+                    "--no-ai",
+                ]
+            )
+
+        self.assertEqual(code, 0, buffer.getvalue())
+        self.assertIn("Status: ok", buffer.getvalue())
+        self.assertIn("Recipe: xlsx_data_task", buffer.getvalue())
 
     def test_offline_picker_matches_a_methodic(self):
         make_methodic(self.job / "inputs" / "methodic.docx")
