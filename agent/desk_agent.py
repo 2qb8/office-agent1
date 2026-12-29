@@ -36,14 +36,24 @@ import io
 import json
 import os
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
 from agent import cost, router
-from agent.deskdive import DeskDiveBridge, DeskDiveError
+from agent.deskdive import (
+    DeskDiveBridge,
+    DeskDiveError,
+    DeskReviewPending,
+    review_state_outcome,
+)
 
 DEFAULT_MAX_STEPS = 12
+DEFAULT_REVIEW_TIMEOUT = 120.0
+REVIEW_TIMEOUT_ENV = "DESK_REVIEW_TIMEOUT"
+DEFAULT_REVIEW_POLL = 1.0
+MIN_REVIEW_POLL = 0.05
 DEFAULT_ACTION_MAX_TOKENS = 900
 DEFAULT_LOCAL_ACTION_MAX_TOKENS = 250
 MAX_TOKENS_ENV = "DESK_MAX_TOKENS"
@@ -205,6 +215,81 @@ def _size_from_text(text: str) -> tuple[int, int] | None:
         return None
 
     return width, height
+
+
+def resolve_review_timeout(
+    env: Mapping[str, str] | None = None,
+    override: float | None = None,
+) -> float:
+    """Seconds to wait for a local DeskDive confirmation, from env or default."""
+
+    if override is not None:
+        try:
+            value = float(override)
+        except (TypeError, ValueError):
+            value = 0.0
+
+        if value > 0:
+            return value
+
+    values = os.environ if env is None else env
+    raw = str(values.get(REVIEW_TIMEOUT_ENV) or "").strip()
+
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = 0.0
+
+        if value > 0:
+            return value
+
+    return DEFAULT_REVIEW_TIMEOUT
+
+
+def _wait_for_review(
+    bridge: Any,
+    timeout: float,
+    *,
+    clock: Any = time.monotonic,
+    sleep: Any = time.sleep,
+) -> tuple[str, float, Any, str]:
+    """Poll the session while a review waits for the local user.
+
+    This only reads the session state through ``session_status``. It never
+    calls resume or approve, so DeskDive confirm mode stays on.
+    """
+
+    started = clock()
+    interval = min(
+        DEFAULT_REVIEW_POLL,
+        max(MIN_REVIEW_POLL, timeout / 2.0),
+    )
+    last_status: Any = {}
+    last_error = ""
+
+    while True:
+        try:
+            status = bridge.session_status()
+            last_status = status
+            outcome = review_state_outcome(status)
+            last_error = ""
+        except DeskDiveError as exc:
+            outcome = "unknown"
+            last_error = str(exc)
+
+        waited = max(0.0, clock() - started)
+
+        if outcome in ("approved", "denied", "unknown"):
+            return outcome, waited, last_status, last_error
+
+        if waited >= timeout:
+            return "timeout", waited, last_status, last_error
+
+        remaining = timeout - waited
+
+        if remaining > 0:
+            sleep(min(interval, remaining))
 
 
 def resolve_image_max_size(
@@ -668,6 +753,7 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             "evidence": payload.get("evidence") or [],
             "summary": payload.get("summary"),
             "question": payload.get("question"),
+            "review_waits": payload.get("review_waits") or [],
         }
     )
 
@@ -722,6 +808,19 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             line += f" error={str(call.get('error'))[:300]}"
 
         lines.append(line)
+
+    for item in payload.get("review_waits") or []:
+        waited = item.get("wait_seconds")
+        waited_text = (
+            f"{float(waited):.2f}s"
+            if isinstance(waited, (int, float))
+            else "unknown"
+        )
+        lines.append(
+            f"Review {item.get('review_id')}: outcome={item.get('outcome')} "
+            f"state={item.get('state') or ''} waited={waited_text} "
+            f"timeout={item.get('timeout_seconds')}s"
+        )
 
     for item in payload.get("history") or []:
         action = item.get("action") or {}
@@ -817,6 +916,7 @@ def run_desk_task(
         "error": "",
         "summary": "",
         "question": "",
+        "review_waits": [],
     }
 
     if not goal_text:
@@ -892,6 +992,9 @@ def run_desk_task(
     final_summary = ""
     question = ""
     history: list[dict[str, Any]] = []
+    review_waits: list[dict[str, Any]] = []
+    review_timeout = resolve_review_timeout(env)
+    stopped_early = False
     steps_done = 0
     screenshots = 0
     evidence: list[str] = []
@@ -1072,6 +1175,92 @@ def run_desk_task(
                     desktop_action,
                     envelope=envelope if isinstance(envelope, dict) else None,
                 )
+            except DeskReviewPending as pending:
+                outcome, waited, last_status, last_error = _wait_for_review(
+                    active_bridge,
+                    review_timeout,
+                )
+                last_state = ""
+
+                if isinstance(last_status, dict):
+                    last_state = str(
+                        last_status.get("state")
+                        or last_status.get("status")
+                        or ""
+                    )
+
+                entry = {
+                    "step": step,
+                    "review_id": pending.review_id,
+                    "outcome": outcome,
+                    "state": last_state or pending.state,
+                    "wait_seconds": round(waited, 3),
+                    "timeout_seconds": review_timeout,
+                }
+
+                if last_error:
+                    entry["error"] = last_error[:500]
+
+                review_waits.append(entry)
+
+                if outcome == "approved":
+                    receipt = {
+                        "status": "approved",
+                        "review_id": pending.review_id,
+                    }
+                else:
+                    if outcome == "denied":
+                        status = "not_approved"
+                        error = (
+                            f"DeskDive review {pending.review_id} was denied "
+                            f"or cancelled after {waited:.1f} s of waiting "
+                            f"for local confirmation (state: "
+                            f"{last_state or 'denied'}). The step was not "
+                            "approved and the job stopped. DeskDive confirm "
+                            "mode stays on; Office Agent never approves an "
+                            "action."
+                        )
+                    elif outcome == "timeout":
+                        status = "not_approved"
+                        error = (
+                            f"DeskDive review {pending.review_id} timed out "
+                            f"after {waited:.1f} s of waiting for local "
+                            f"confirmation (limit {review_timeout:g} s from "
+                            f"{REVIEW_TIMEOUT_ENV}). The session was "
+                            "stopped and the step was not approved. DeskDive "
+                            "confirm mode stays on; Office Agent cannot "
+                            "approve it. Confirm the action on the desktop "
+                            "Confirm button, then run again."
+                        )
+
+                        try:
+                            active_bridge.session_stop()
+                            stopped_early = True
+                        except Exception:
+                            pass
+                    else:
+                        status = "deskdive_error"
+                        error = (
+                            f"DeskDive review {pending.review_id} ended in "
+                            f"an unknown state after {waited:.1f} s "
+                            f"(state: {last_state or '(missing)'})"
+                            + (f": {last_error}" if last_error else "")
+                        )
+
+                    history.append(
+                        {
+                            "step": step,
+                            "action": action,
+                            "ok": False,
+                            "kind": "not_approved"
+                            if outcome in ("denied", "timeout")
+                            else "protocol",
+                            "status": outcome,
+                            "review_id": pending.review_id,
+                            "error": error,
+                        }
+                    )
+                    break
             except DeskDiveError as exc:
                 status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
                 error = str(exc)
@@ -1103,7 +1292,7 @@ def run_desk_task(
         status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
         error = str(exc)
     finally:
-        if started:
+        if started and not stopped_early:
             try:
                 active_bridge.session_stop()
             except Exception:
@@ -1119,6 +1308,7 @@ def run_desk_task(
             "steps": steps_done,
             "screenshots": screenshots,
             "history": history,
+            "review_waits": review_waits,
             "evidence": evidence,
             "output": evidence[-1] if evidence else None,
             "error": error,

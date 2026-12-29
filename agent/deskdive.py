@@ -89,6 +89,22 @@ class DeskDiveError(RuntimeError):
         self.detail = str(detail or "")
 
 
+class DeskReviewPending(DeskDiveError):
+    """DeskDive is waiting for local confirmation of one action."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        review_id: Any = None,
+        state: str = "reviewing",
+        detail: str = "",
+    ) -> None:
+        super().__init__(message, kind="not_approved", detail=detail)
+        self.review_id = review_id
+        self.state = str(state or "reviewing")
+
+
 # ----------------------------------------------------------------------
 # Path setting
 # ----------------------------------------------------------------------
@@ -310,6 +326,103 @@ def approval_kind(data: Any) -> str:
 
     return "protocol"
 
+
+REVIEW_WAIT_STATES = {"reviewing", "review", "awaiting_confirmation"}
+REVIEW_DENIED_STATES = {
+    "denied",
+    "rejected",
+    "cancelled",
+    "canceled",
+    "not_approved",
+    "declined",
+    "refused",
+    "aborted",
+}
+REVIEW_APPROVED_STATES = READY_STATES | {
+    "approved",
+    "confirmed",
+    "accepted",
+    "executed",
+}
+
+
+def is_reviewing(data: Any) -> bool:
+    """True when the result names a review that is still waiting."""
+
+    if _raw_review_id(data) is None:
+        return False
+
+    return _state_name(data) in REVIEW_WAIT_STATES
+
+
+def _decision_text(data: Any) -> str:
+    """Any review decision field as lower-case text."""
+
+    if not isinstance(data, dict):
+        return ""
+
+    parts: list[str] = []
+
+    for key in ("decision", "review_status", "outcome", "review_state"):
+        value = data.get(key)
+
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip().lower())
+
+    review = data.get("review")
+
+    if isinstance(review, dict):
+        for key in ("state", "status", "decision", "outcome"):
+            value = review.get(key)
+
+            if isinstance(value, str) and value.strip():
+                parts.append(value.strip().lower())
+
+    return " ".join(parts)
+
+
+def review_state_outcome(data: Any) -> str:
+    """Outcome of one review poll: waiting, approved, denied or unknown."""
+
+    state = _state_name(data)
+    decision = _decision_text(data)
+
+    if state in REVIEW_WAIT_STATES:
+        return "waiting"
+
+    if state in REVIEW_DENIED_STATES:
+        return "denied"
+
+    if state in REVIEW_APPROVED_STATES:
+        return "approved"
+
+    if state in NOT_APPROVED_STATES:
+        return "denied"
+
+    if decision:
+        if any(
+            word in decision
+            for word in (
+                "den",
+                "reject",
+                "cancel",
+                "declin",
+                "refus",
+                "abort",
+            )
+        ):
+            return "denied"
+
+        if any(
+            word in decision
+            for word in ("approv", "confirm", "accept", "execut")
+        ):
+            return "approved"
+
+    if not state and not decision:
+        return "waiting"
+
+    return "unknown"
 
 def _nested_json(data: Any) -> Any:
     """Return data, or JSON found in a single text field."""
@@ -821,6 +934,17 @@ class DeskDiveBridge:
             data = {}
 
         if result.get("is_error"):
+            if is_reviewing(data):
+                raise DeskReviewPending(
+                    approval_problem(data)
+                    or "DeskDive is waiting for confirmation on the desktop "
+                    "overlay. Confirm it there; Office Agent keeps the "
+                    "session open and waits.",
+                    review_id=_raw_review_id(data),
+                    state=_raw_state(data) or "reviewing",
+                    detail=text,
+                )
+
             problem = approval_problem(data)
 
             if not problem and "review" in (text + " " + json.dumps(data, default=str)).lower():
@@ -841,6 +965,17 @@ class DeskDiveBridge:
                 "DeskDive action failed: "
                 + (text or json.dumps(data, ensure_ascii=False, default=str)),
                 kind="tool",
+                detail=text,
+            )
+
+        if is_reviewing(data):
+            raise DeskReviewPending(
+                approval_problem(data)
+                or "DeskDive is waiting for confirmation on the desktop "
+                "overlay. Confirm it there; Office Agent keeps the session "
+                "open and waits.",
+                review_id=_raw_review_id(data),
+                state=_raw_state(data) or "reviewing",
                 detail=text,
             )
 
