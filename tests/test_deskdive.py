@@ -56,6 +56,7 @@ IMAGE = os.environ.get("FAKE_DESKDIVE_IMAGE", "")
 ACTED = False
 STATUS_POLLS = 0
 EXECUTED = False
+REJECTED_OBSERVES = 0
 
 
 def send(obj):
@@ -239,41 +240,75 @@ while True:
         elif name == "overlay_annotate":
             send({"jsonrpc": "2.0", "id": mid, "result": text_result({"status": "ok"})})
         elif name == "desktop_observe":
-            meta = {
-                "width": 1024,
-                "height": 640,
-                "bounds": {"x": 0, "y": 0, "width": 1920, "height": 1080},
-                "active_window": (
-                    {"title": "Untitled - Notepad", "app": "notepad"}
-                    if MODE == "paused_approve" and EXECUTED
-                    else {"title": "Test window", "app": "notepad"}
-                ),
-                "pointer": {"x": 0.5, "y": 0.5},
-                "observation_id": 1,
-                "ocr": (
-                    [{"text": "Untitled - Notepad"}, {"text": "Hello"}]
-                    if MODE == "paused_approve" and EXECUTED
-                    else [{"text": "Hello"}, {"text": "Send"}]
-                ),
-                "envelope": {
-                    "session_id": "fake",
-                    "generation_id": 1,
-                    "seq": 1,
-                    "command_id": "mcp-1",
-                    "scene_revision": 1,
-                },
-            }
-            send({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {
-                    "content": [
-                        {"type": "text", "text": json.dumps(meta)},
-                        {"type": "image", "mimeType": "image/jpeg", "data": IMAGE},
-                    ],
-                    "isError": False,
-                },
-            })
+            reject = (
+                ACTED
+                and MODE == "ready_paused_observe_timeout"
+            ) or (
+                ACTED
+                and MODE == "ready_paused_observe"
+                and REJECTED_OBSERVES < 2
+            )
+            if reject:
+                REJECTED_OBSERVES += 1
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "Action rejected: session is "
+                                    "currently paused."
+                                ),
+                            }
+                        ],
+                        "isError": True,
+                    },
+                })
+            else:
+                changed = (
+                    (MODE == "paused_approve" and EXECUTED)
+                    or (
+                        MODE == "ready_paused_observe"
+                        and REJECTED_OBSERVES >= 2
+                    )
+                )
+                meta = {
+                    "width": 1024,
+                    "height": 640,
+                    "bounds": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                    "active_window": (
+                        {"title": "Untitled - Notepad", "app": "notepad"}
+                        if changed
+                        else {"title": "Test window", "app": "notepad"}
+                    ),
+                    "pointer": {"x": 0.5, "y": 0.5},
+                    "observation_id": 1,
+                    "ocr": (
+                        [{"text": "Untitled - Notepad"}, {"text": "Hello"}]
+                        if changed
+                        else [{"text": "Hello"}, {"text": "Send"}]
+                    ),
+                    "envelope": {
+                        "session_id": "fake",
+                        "generation_id": 1,
+                        "seq": 1,
+                        "command_id": "mcp-1",
+                        "scene_revision": 1,
+                    },
+                }
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "content": [
+                            {"type": "text", "text": json.dumps(meta)},
+                            {"type": "image", "mimeType": "image/jpeg", "data": IMAGE},
+                        ],
+                        "isError": False,
+                    },
+                })
         elif name == "desktop_act":
             if MODE in {
                 "review",
@@ -284,6 +319,8 @@ while True:
                 "paused_approve",
                 "paused_deny",
                 "paused_timeout",
+                "ready_paused_observe",
+                "ready_paused_observe_timeout",
             }:
                 ACTED = True
                 data = {
@@ -1751,6 +1788,82 @@ class DeskAgentTests(FakeServerCase):
         self.assertEqual(result["review_waits"][0]["state"], "paused")
         self.assertEqual(result["review_waits"][0]["review_id"], "r2")
         self.assertGreaterEqual(result["review_waits"][0]["wait_seconds"], 0.19)
+
+        report = json.loads(
+            (self.job / "report.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(report["review_waits"][0]["outcome"], "timeout")
+        log_text = (self.job / "run.log").read_text(encoding="utf-8")
+        self.assertIn("Review r2: outcome=timeout", log_text)
+
+    def test_paused_rejection_on_check_retries_then_continues(self):
+        llm = ScriptedVisionLLM(
+            [
+                '{"action":"key","keys":["enter"]}',
+                '{"action":"done","summary":"finished"}',
+            ]
+        )
+        result = run_desk_task(
+            self.job,
+            "Press enter",
+            bridge=self.bridge("ready_paused_observe"),
+            llm=llm,
+            env={"DESK_REVIEW_TIMEOUT": "2"},
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(len(self.tools_called("session_stop")), 1)
+        self.assertEqual(len(self.tools_called("session_resume")), 1)
+        entry = result["review_waits"][0]
+        self.assertEqual(entry["outcome"], "approved")
+        self.assertEqual(entry["state"], "ready")
+        self.assertEqual(entry["retried"], 2)
+        self.assertIn("currently paused", entry["error"])
+        self.assertEqual(result["history"][0]["status"], "approved")
+
+        report = json.loads(
+            (self.job / "report.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(report["review_waits"][0]["outcome"], "approved")
+        self.assertEqual(report["review_waits"][0]["retried"], 2)
+        log_text = (self.job / "run.log").read_text(encoding="utf-8")
+        self.assertIn("Review r2: outcome=approved", log_text)
+        self.assertIn("retried=2", log_text)
+
+    def test_paused_rejection_until_timeout_ends_cleanly(self):
+        llm = ScriptedVisionLLM(
+            [
+                '{"action":"key","keys":["enter"]}',
+                '{"action":"done"}',
+            ]
+        )
+        result = run_desk_task(
+            self.job,
+            "Press enter",
+            bridge=self.bridge("ready_paused_observe_timeout"),
+            llm=llm,
+            env={"DESK_REVIEW_TIMEOUT": "0.3"},
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "not_approved")
+        self.assertIn("timed out", result["error"])
+        self.assertIn("not approved", result["error"])
+        self.assertIn("r2", result["error"])
+        self.assertIn("currently paused", result["error"])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(len(self.tools_called("session_stop")), 1)
+        self.assertEqual(len(self.tools_called("session_resume")), 1)
+        entry = result["review_waits"][0]
+        self.assertEqual(entry["outcome"], "timeout")
+        self.assertEqual(entry["state"], "ready")
+        self.assertEqual(entry["review_id"], "r2")
+        self.assertGreaterEqual(entry["retried"], 1)
+        self.assertIn("currently paused", entry["error"])
+        self.assertGreaterEqual(entry["wait_seconds"], 0.19)
+        self.assertEqual(result["history"][0]["kind"], "not_approved")
 
         report = json.loads(
             (self.job / "report.json").read_text(encoding="utf-8")

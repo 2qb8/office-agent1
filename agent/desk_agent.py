@@ -55,6 +55,25 @@ DEFAULT_REVIEW_TIMEOUT = 120.0
 REVIEW_TIMEOUT_ENV = "DESK_REVIEW_TIMEOUT"
 DEFAULT_REVIEW_POLL = 1.0
 MIN_REVIEW_POLL = 0.05
+DEFAULT_REVIEW_RETRY_DELAY = 0.2
+# Errors that mean DeskDive is still busy with a confirmation prompt, not
+# that the protocol is broken. The real DeskDive 0.4.2 says this when a
+# call arrives while the prompt is still closing:
+#   Action rejected: session is currently paused.
+_REVIEW_BUSY_PHRASES = (
+    "session is currently paused",
+    "session is currently busy",
+    "session is paused",
+    "session is busy",
+    "session paused",
+    "session busy",
+    "currently paused",
+    "review is still open",
+    "review still open",
+    "review is still pending",
+    "review still pending",
+    "still waiting for confirmation",
+)
 DEFAULT_ACTION_MAX_TOKENS = 900
 DEFAULT_LOCAL_ACTION_MAX_TOKENS = 250
 MAX_TOKENS_ENV = "DESK_MAX_TOKENS"
@@ -280,6 +299,7 @@ def _wait_for_review(
     *,
     clock: Any = time.monotonic,
     sleep: Any = time.sleep,
+    started: float | None = None,
 ) -> tuple[str, float, Any, str]:
     """Poll the session while a review waits for the local user.
 
@@ -287,7 +307,7 @@ def _wait_for_review(
     calls resume or approve, so DeskDive confirm mode stays on.
     """
 
-    started = clock()
+    started = clock() if started is None else started
     interval = min(
         DEFAULT_REVIEW_POLL,
         max(MIN_REVIEW_POLL, timeout / 2.0),
@@ -317,6 +337,80 @@ def _wait_for_review(
 
         if remaining > 0:
             sleep(min(interval, remaining))
+
+
+def is_session_busy_error(message: Any) -> bool:
+    """True when DeskDive rejected a call because the session is busy."""
+
+    text = " ".join(str(message or "").lower().split())
+
+    return any(phrase in text for phrase in _REVIEW_BUSY_PHRASES)
+
+
+def _observe_after_review(
+    bridge: Any,
+    timeout: float,
+    *,
+    clock: Any = time.monotonic,
+    sleep: Any = time.sleep,
+    started: float | None = None,
+) -> tuple[dict[str, Any] | None, int, str, bool]:
+    """Read the screen after a review, retrying while the session is busy.
+
+    When the confirm prompt closes, DeskDive can report ``ready`` a little
+    before it stops rejecting calls with "session is currently paused".
+    That is not a protocol error: poll the session status and try again
+    inside the same wait budget. A different error is raised again.
+
+    Returns ``(observation, retried, last_error, timed_out)``.
+    """
+
+    started = clock() if started is None else started
+    retried = 0
+    last_error = ""
+
+    while True:
+        try:
+            observation = bridge.observe(
+                max_size=list(OBSERVE_MAX_SIZE)
+            )
+        except DeskDiveError as exc:
+            if not is_session_busy_error(exc):
+                raise
+
+            retried += 1
+            last_error = str(exc)
+            waited = max(0.0, clock() - started)
+
+            if waited >= timeout:
+                return None, retried, last_error, True
+
+            remaining = timeout - waited
+            sleep(min(DEFAULT_REVIEW_RETRY_DELAY, remaining))
+            waited = max(0.0, clock() - started)
+
+            if waited >= timeout:
+                return None, retried, last_error, True
+
+            try:
+                status = bridge.session_status()
+            except DeskDiveError as status_exc:
+                last_error = str(status_exc)
+                continue
+
+            if review_state_outcome(status) == "waiting":
+                outcome, _, _, _ = _wait_for_review(
+                    bridge,
+                    timeout,
+                    clock=clock,
+                    sleep=sleep,
+                    started=started,
+                )
+
+                if outcome == "timeout":
+                    return None, retried, last_error, True
+        else:
+            return observation, retried, last_error, False
 
 
 def _observation_changed(before: Any, after: Any) -> bool:
@@ -887,11 +981,17 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             if isinstance(waited, (int, float))
             else "unknown"
         )
-        lines.append(
+        review_line = (
             f"Review {item.get('review_id')}: outcome={item.get('outcome')} "
             f"state={item.get('state') or ''} waited={waited_text} "
-            f"timeout={item.get('timeout_seconds')}s"
+            f"timeout={item.get('timeout_seconds')}s "
+            f"retried={int(item.get('retried') or 0)}"
         )
+
+        if item.get("error"):
+            review_line += f" error={str(item.get('error'))[:300]}"
+
+        lines.append(review_line)
 
     for item in payload.get("history") or []:
         action = item.get("action") or {}
@@ -1095,9 +1195,35 @@ def run_desk_task(
                         max_size=list(OBSERVE_MAX_SIZE)
                     )
                 except DeskDiveError as exc:
-                    status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
-                    error = str(exc)
-                    break
+                    if not is_session_busy_error(exc):
+                        status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
+                        error = str(exc)
+                        break
+
+                    # DeskDive may still be closing the last review prompt.
+                    try:
+                        observation, _, busy_error, busy_timeout = (
+                            _observe_after_review(
+                                active_bridge,
+                                review_timeout,
+                            )
+                        )
+                    except DeskDiveError as retry_exc:
+                        status = STATUS_BY_KIND.get(
+                            retry_exc.kind,
+                            "deskdive_error",
+                        )
+                        error = str(retry_exc)
+                        break
+
+                    if busy_timeout or observation is None:
+                        status = "deskdive_error"
+                        error = (
+                            "DeskDive kept rejecting the screen read because "
+                            "the session was still busy"
+                            + (f": {busy_error}" if busy_error else "")
+                        )
+                        break
 
             steps_done = step
             image_b64 = str(observation.get("image_base64") or "")
@@ -1253,9 +1379,12 @@ def run_desk_task(
                     envelope=envelope if isinstance(envelope, dict) else None,
                 )
             except DeskReviewPending as pending:
+                wait_started = time.monotonic()
+                retried = 0
                 outcome, waited, last_status, last_error = _wait_for_review(
                     active_bridge,
                     review_timeout,
+                    started=wait_started,
                 )
                 last_state = ""
 
@@ -1271,9 +1400,16 @@ def run_desk_task(
                 if outcome == "check":
                     # The prompt is gone without a clear decision. A fresh
                     # observation shows whether the pending action ran.
+                    # DeskDive can report ``ready`` while the prompt is still
+                    # closing and reject the read as paused; retry that in
+                    # the same wait budget instead of failing the job.
                     try:
-                        fresh = active_bridge.observe(
-                            max_size=list(OBSERVE_MAX_SIZE)
+                        fresh, more_retries, reject_error, timed_out = (
+                            _observe_after_review(
+                                active_bridge,
+                                review_timeout,
+                                started=wait_started,
+                            )
                         )
                     except DeskDiveError as exc:
                         outcome = "unknown"
@@ -1282,20 +1418,30 @@ def run_desk_task(
                             f"{exc}"
                         )
                     else:
-                        fresh_path = fresh.get("image_path")
+                        retried += more_retries
 
-                        if fresh_path:
-                            evidence.append(str(fresh_path))
+                        if reject_error:
+                            last_error = reject_error
 
-                        if str(fresh.get("image_base64") or ""):
-                            screenshots += 1
-                            tracker.add_screenshots(1)
+                        waited = max(0.0, time.monotonic() - wait_started)
 
-                        if _observation_changed(observation, fresh):
-                            outcome = "approved"
-                            verified_observation = fresh
+                        if timed_out or fresh is None:
+                            outcome = "timeout"
                         else:
-                            outcome = "denied"
+                            fresh_path = fresh.get("image_path")
+
+                            if fresh_path:
+                                evidence.append(str(fresh_path))
+
+                            if str(fresh.get("image_base64") or ""):
+                                screenshots += 1
+                                tracker.add_screenshots(1)
+
+                            if _observation_changed(observation, fresh):
+                                outcome = "approved"
+                                verified_observation = fresh
+                            else:
+                                outcome = "denied"
 
                 entry = {
                     "step": step,
@@ -1304,6 +1450,7 @@ def run_desk_task(
                     "state": last_state or pending.state,
                     "wait_seconds": round(waited, 3),
                     "timeout_seconds": review_timeout,
+                    "retried": retried,
                 }
 
                 if last_error:
@@ -1334,6 +1481,13 @@ def run_desk_task(
                         )
                     elif outcome == "timeout":
                         status = "not_approved"
+                        retry_note = (
+                            f" The screen check was rejected {retried} "
+                            "time(s) because the session was still busy; "
+                            f"last error: {last_error}"
+                            if retried and last_error
+                            else ""
+                        )
                         error = (
                             f"DeskDive review {pending.review_id} timed out "
                             f"after {waited:.1f} s of waiting for local "
@@ -1343,6 +1497,7 @@ def run_desk_task(
                             "confirm mode stays on; Office Agent cannot "
                             "approve it. Confirm the action on the desktop "
                             "Confirm button, then run again."
+                            f"{retry_note}"
                         )
 
                         try:
