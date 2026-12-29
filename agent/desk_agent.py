@@ -32,6 +32,7 @@ is what DeskDive uses for ``point`` targets. ``element`` becomes a DeskDive
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -74,6 +75,18 @@ ALLOWED_ACTIONS = (
     "done",
     "ask",
 )
+MODIFIER_KEYS = {
+    "win",
+    "windows",
+    "ctrl",
+    "control",
+    "alt",
+    "shift",
+    "meta",
+    "cmd",
+    "command",
+    "super",
+}
 
 # JSON schema for one action object, sent to local Ollama models as
 # structured output so the reply cannot be prose.
@@ -90,7 +103,16 @@ ACTION_JSON_SCHEMA: dict[str, Any] = {
         "button": {"type": "string", "enum": ["left", "right", "middle"]},
         "count": {"type": "integer"},
         "text": {"type": "string"},
-        "keys": {"type": "array", "items": {"type": "string"}},
+        "keys": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "description": (
+                "Keys pressed together as one chord, for example "
+                "[\"win\",\"r\"] or [\"ctrl\",\"s\"]. A modifier "
+                "such as win is not a complete action by itself."
+            ),
+        },
         "delta": {"type": "integer"},
         "seconds": {"type": "number"},
         "amount": {"type": "integer"},
@@ -121,6 +143,7 @@ Allowed replies:
 {"action":"click","element":"Send"}
 {"action":"type","text":"hello"}
 {"action":"key","keys":["ctrl","s"]}
+{"action":"key","keys":["win","r"]}
 {"action":"scroll","x":0.5,"y":0.5,"delta":-3}
 {"action":"wait","seconds":1}
 {"action":"done","summary":"what was achieved"}
@@ -132,6 +155,10 @@ Rules:
 - Use click with element only when that visible text appears in the screen
   summary. Otherwise click a point read from the screenshot.
 - One action per reply. Never list two actions.
+- For a key combination, put every key in one keys list in order, for
+  example {"action":"key","keys":["win","r"]} to open Run, or
+  {"action":"key","keys":["ctrl","s"]} to save. Never send a modifier
+  alone such as ["win"] or ["ctrl"].
 - Use done when the goal is complete. Use ask when you cannot continue safely.
 - Risky clicks wait for a local Confirm on the desktop. If a step is not
   approved, stop and say so; never try to bypass it.
@@ -280,7 +307,7 @@ def _wait_for_review(
 
         waited = max(0.0, clock() - started)
 
-        if outcome in ("approved", "denied", "unknown"):
+        if outcome in ("approved", "denied", "check", "unknown"):
             return outcome, waited, last_status, last_error
 
         if waited >= timeout:
@@ -290,6 +317,43 @@ def _wait_for_review(
 
         if remaining > 0:
             sleep(min(interval, remaining))
+
+
+def _observation_changed(before: Any, after: Any) -> bool:
+    """True when a fresh observation differs enough to show the action ran.
+
+    The pointer is ignored: the user moves the mouse to click Confirm or
+    Deny, so a pointer move does not prove the action ran.
+    """
+
+    def fingerprint(observation: Any) -> tuple[Any, ...]:
+        observation = observation if isinstance(observation, dict) else {}
+        meta = (
+            observation.get("meta")
+            if isinstance(observation.get("meta"), dict)
+            else {}
+        )
+        window = meta.get("active_window") or meta.get("window")
+        image = str(observation.get("image_base64") or "")
+
+        return (
+            json.dumps(
+                window,
+                sort_keys=True,
+                ensure_ascii=False,
+                default=str,
+            ),
+            json.dumps(
+                meta.get("bounds"),
+                sort_keys=True,
+                ensure_ascii=False,
+                default=str,
+            ),
+            _ocr_text(meta.get("ocr")),
+            hashlib.sha256(image.encode("ascii", "ignore")).hexdigest(),
+        )
+
+    return fingerprint(before) != fingerprint(after)
 
 
 def resolve_image_max_size(
@@ -457,6 +521,13 @@ def parse_action(reply: str) -> dict[str, Any]:
 
         if not keys:
             raise DeskActionError("key needs at least one key name")
+
+        if len(keys) == 1 and keys[0].lower() in MODIFIER_KEYS:
+            raise DeskActionError(
+                f"key '{keys[0]}' is a modifier and does nothing alone; "
+                "send the whole chord, for example "
+                '{"action":"key","keys":["win","r"]}'
+            )
 
         return {"action": "key", "keys": keys}
 
@@ -997,6 +1068,8 @@ def run_desk_task(
     stopped_early = False
     steps_done = 0
     screenshots = 0
+    pending_observation: dict[str, Any] | None = None
+
     evidence: list[str] = []
 
     try:
@@ -1013,14 +1086,18 @@ def run_desk_task(
                 )
                 break
 
-            try:
-                observation = active_bridge.observe(
-                    max_size=list(OBSERVE_MAX_SIZE)
-                )
-            except DeskDiveError as exc:
-                status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
-                error = str(exc)
-                break
+            if pending_observation is not None:
+                observation = pending_observation
+                pending_observation = None
+            else:
+                try:
+                    observation = active_bridge.observe(
+                        max_size=list(OBSERVE_MAX_SIZE)
+                    )
+                except DeskDiveError as exc:
+                    status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
+                    error = str(exc)
+                    break
 
             steps_done = step
             image_b64 = str(observation.get("image_base64") or "")
@@ -1189,6 +1266,37 @@ def run_desk_task(
                         or ""
                     )
 
+                verified_observation: dict[str, Any] | None = None
+
+                if outcome == "check":
+                    # The prompt is gone without a clear decision. A fresh
+                    # observation shows whether the pending action ran.
+                    try:
+                        fresh = active_bridge.observe(
+                            max_size=list(OBSERVE_MAX_SIZE)
+                        )
+                    except DeskDiveError as exc:
+                        outcome = "unknown"
+                        last_error = (
+                            "could not read the screen after the review: "
+                            f"{exc}"
+                        )
+                    else:
+                        fresh_path = fresh.get("image_path")
+
+                        if fresh_path:
+                            evidence.append(str(fresh_path))
+
+                        if str(fresh.get("image_base64") or ""):
+                            screenshots += 1
+                            tracker.add_screenshots(1)
+
+                        if _observation_changed(observation, fresh):
+                            outcome = "approved"
+                            verified_observation = fresh
+                        else:
+                            outcome = "denied"
+
                 entry = {
                     "step": step,
                     "review_id": pending.review_id,
@@ -1208,6 +1316,10 @@ def run_desk_task(
                         "status": "approved",
                         "review_id": pending.review_id,
                     }
+
+                    if verified_observation is not None:
+                        # Use the fresh observation for the next step.
+                        pending_observation = verified_observation
                 else:
                     if outcome == "denied":
                         status = "not_approved"

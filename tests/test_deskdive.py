@@ -54,6 +54,8 @@ MODE = os.environ.get("FAKE_DESKDIVE_MODE", "normal")
 LOG = os.environ.get("FAKE_DESKDIVE_LOG", "")
 IMAGE = os.environ.get("FAKE_DESKDIVE_IMAGE", "")
 ACTED = False
+STATUS_POLLS = 0
+EXECUTED = False
 
 
 def send(obj):
@@ -194,6 +196,30 @@ while True:
                     data = {"state": "denied", "session_id": "fake", "review_id": "r2"}
                 else:
                     data = {"state": "ready", "session_id": "fake", "review_id": None}
+            elif MODE == "paused_approve":
+                if ACTED:
+                    STATUS_POLLS += 1
+                    if STATUS_POLLS >= 3:
+                        EXECUTED = True
+                        data = {"state": "active", "session_id": "fake", "review_id": None}
+                    else:
+                        data = {"state": "paused", "session_id": "fake", "review_id": "r2"}
+                else:
+                    data = {"state": "ready", "session_id": "fake", "review_id": None}
+            elif MODE == "paused_deny":
+                if ACTED:
+                    STATUS_POLLS += 1
+                    if STATUS_POLLS >= 3:
+                        data = {"state": "active", "session_id": "fake", "review_id": None}
+                    else:
+                        data = {"state": "paused", "session_id": "fake", "review_id": "r2"}
+                else:
+                    data = {"state": "ready", "session_id": "fake", "review_id": None}
+            elif MODE == "paused_timeout":
+                if ACTED:
+                    data = {"state": "paused", "session_id": "fake", "review_id": "r2"}
+                else:
+                    data = {"state": "ready", "session_id": "fake", "review_id": None}
             elif MODE in {"review_act", "review_act_timeout"}:
                 if ACTED:
                     data = {"state": "reviewing", "session_id": "fake", "review_id": "r2"}
@@ -217,10 +243,18 @@ while True:
                 "width": 1024,
                 "height": 640,
                 "bounds": {"x": 0, "y": 0, "width": 1920, "height": 1080},
-                "active_window": {"title": "Test window", "app": "notepad"},
+                "active_window": (
+                    {"title": "Untitled - Notepad", "app": "notepad"}
+                    if MODE == "paused_approve" and EXECUTED
+                    else {"title": "Test window", "app": "notepad"}
+                ),
                 "pointer": {"x": 0.5, "y": 0.5},
                 "observation_id": 1,
-                "ocr": [{"text": "Hello"}, {"text": "Send"}],
+                "ocr": (
+                    [{"text": "Untitled - Notepad"}, {"text": "Hello"}]
+                    if MODE == "paused_approve" and EXECUTED
+                    else [{"text": "Hello"}, {"text": "Send"}]
+                ),
                 "envelope": {
                     "session_id": "fake",
                     "generation_id": 1,
@@ -247,6 +281,9 @@ while True:
                 "review_act_approve",
                 "review_act_deny",
                 "review_act_timeout",
+                "paused_approve",
+                "paused_deny",
+                "paused_timeout",
             }:
                 ACTED = True
                 data = {
@@ -731,6 +768,19 @@ class ActionTests(unittest.TestCase):
         )
         self.assertEqual(
             to_desktop_action(
+                parse_action('{"action":"key","keys":["win","r"]}')
+            ),
+            {"key": {"chord": ["win", "r"]}},
+        )
+
+    def test_key_schema_and_prompt_show_a_win_r_chord(self):
+        keys = desk_agent.ACTION_JSON_SCHEMA["properties"]["keys"]
+
+        self.assertEqual(keys["type"], "array")
+        self.assertIn("win", keys["description"].lower())
+        self.assertIn('["win","r"]', desk_agent.DESK_SYSTEM_PROMPT)
+        self.assertEqual(
+            to_desktop_action(
                 parse_action(
                     '{"action":"scroll","x":0.4,"y":0.6,"delta":-3}'
                 )
@@ -794,6 +844,7 @@ class ActionTests(unittest.TestCase):
             '{"action":"click","element":"Send","button":"side"}',
             '{"action":"type"}',
             '{"action":"key","keys":[]}',
+            '{"action":"key","keys":["win"]}',
             '{"action":"scroll","delta":0}',
             '{"action":"scroll","delta":50}',
             '{"action":"wait","seconds":-1}',
@@ -1577,6 +1628,134 @@ class DeskAgentTests(FakeServerCase):
         )
         self.assertEqual(report["review_waits"][0]["outcome"], "timeout")
         self.assertIn("timed out", report["error"])
+        log_text = (self.job / "run.log").read_text(encoding="utf-8")
+        self.assertIn("Review r2: outcome=timeout", log_text)
+
+    def test_paused_state_counts_as_waiting_not_denied(self):
+        self.assertEqual(
+            deskdive.review_state_outcome(
+                {"state": "paused", "review_id": "r2"}
+            ),
+            "waiting",
+        )
+        self.assertEqual(
+            deskdive.review_state_outcome(
+                {"state": "denied", "review_id": "r2"}
+            ),
+            "denied",
+        )
+        self.assertTrue(
+            deskdive.is_reviewing({"state": "paused", "review_id": "r2"})
+        )
+
+    def test_paused_then_approved_continues_the_loop(self):
+        llm = ScriptedVisionLLM(
+            [
+                '{"action":"key","keys":["enter"]}',
+                '{"action":"done","summary":"finished"}',
+            ]
+        )
+        result = run_desk_task(
+            self.job,
+            "Press enter",
+            bridge=self.bridge("paused_approve"),
+            llm=llm,
+            env={"DESK_REVIEW_TIMEOUT": "2"},
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(len(llm.calls), 2)
+        self.assertGreaterEqual(len(self.tools_called("session_status")), 3)
+        # session_resume is only the read-only start call; the wait loop
+        # never resumes or approves the pending prompt.
+        self.assertEqual(len(self.tools_called("session_resume")), 1)
+        calls = self.calls()
+        first_act = next(
+            index
+            for index, item in enumerate(calls)
+            if item.get("tool") == "desktop_act"
+        )
+        resume_index = next(
+            index
+            for index, item in enumerate(calls)
+            if item.get("tool") == "session_resume"
+        )
+        self.assertLess(resume_index, first_act)
+        self.assertEqual(len(self.tools_called("session_stop")), 1)
+        self.assertEqual(result["review_waits"][0]["outcome"], "approved")
+        self.assertEqual(result["review_waits"][0]["review_id"], "r2")
+        self.assertEqual(result["history"][0]["status"], "approved")
+
+        report = json.loads(
+            (self.job / "report.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(report["review_waits"][0]["outcome"], "approved")
+        log_text = (self.job / "run.log").read_text(encoding="utf-8")
+        self.assertIn("Review r2: outcome=approved", log_text)
+
+    def test_paused_then_denied_stops_as_denied(self):
+        llm = ScriptedVisionLLM(
+            [
+                '{"action":"key","keys":["enter"]}',
+                '{"action":"done"}',
+            ]
+        )
+        result = run_desk_task(
+            self.job,
+            "Press enter",
+            bridge=self.bridge("paused_deny"),
+            llm=llm,
+            env={"DESK_REVIEW_TIMEOUT": "2"},
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "not_approved")
+        self.assertIn("denied", result["error"])
+        self.assertIn("r2", result["error"])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(len(self.tools_called("session_stop")), 1)
+        self.assertEqual(result["review_waits"][0]["outcome"], "denied")
+        self.assertEqual(result["review_waits"][0]["state"], "active")
+        self.assertEqual(result["history"][0]["kind"], "not_approved")
+
+        report = json.loads(
+            (self.job / "report.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(report["review_waits"][0]["outcome"], "denied")
+
+    def test_paused_that_never_resolves_times_out(self):
+        llm = ScriptedVisionLLM(
+            [
+                '{"action":"key","keys":["enter"]}',
+                '{"action":"done"}',
+            ]
+        )
+        result = run_desk_task(
+            self.job,
+            "Press enter",
+            bridge=self.bridge("paused_timeout"),
+            llm=llm,
+            env={"DESK_REVIEW_TIMEOUT": "0.2"},
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "not_approved")
+        self.assertIn("timed out", result["error"])
+        self.assertIn("not approved", result["error"])
+        self.assertIn("r2", result["error"])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(len(self.tools_called("session_stop")), 1)
+        self.assertGreaterEqual(len(self.tools_called("session_status")), 2)
+        self.assertEqual(result["review_waits"][0]["outcome"], "timeout")
+        self.assertEqual(result["review_waits"][0]["state"], "paused")
+        self.assertEqual(result["review_waits"][0]["review_id"], "r2")
+        self.assertGreaterEqual(result["review_waits"][0]["wait_seconds"], 0.19)
+
+        report = json.loads(
+            (self.job / "report.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(report["review_waits"][0]["outcome"], "timeout")
         log_text = (self.job / "run.log").read_text(encoding="utf-8")
         self.assertIn("Review r2: outcome=timeout", log_text)
 

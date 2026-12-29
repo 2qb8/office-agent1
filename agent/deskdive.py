@@ -327,7 +327,19 @@ def approval_kind(data: Any) -> str:
     return "protocol"
 
 
-REVIEW_WAIT_STATES = {"reviewing", "review", "awaiting_confirmation"}
+# States where DeskDive holds the action and shows the local confirmation
+# prompt. ``paused`` is one of them: on a real run the session reported
+# ``paused`` while the prompt waited for the user's Confirm click.
+REVIEW_WAIT_STATES = {
+    "reviewing",
+    "review",
+    "awaiting_confirmation",
+    "awaiting_approval",
+    "pending_confirmation",
+    "pending_review",
+    "paused",
+    "suspended",
+}
 REVIEW_DENIED_STATES = {
     "denied",
     "rejected",
@@ -338,19 +350,42 @@ REVIEW_DENIED_STATES = {
     "refused",
     "aborted",
 }
-REVIEW_APPROVED_STATES = READY_STATES | {
+# States that prove the pending action ran (not just that the prompt closed).
+REVIEW_APPROVED_STATES = {
     "approved",
     "confirmed",
     "accepted",
     "executed",
 }
+_REVIEW_DENIED_WORDS = {
+    "denied",
+    "deny",
+    "rejected",
+    "reject",
+    "cancelled",
+    "canceled",
+    "cancel",
+    "declined",
+    "decline",
+    "refused",
+    "refuse",
+    "aborted",
+    "abort",
+}
+_REVIEW_APPROVED_WORDS = {
+    "approved",
+    "approve",
+    "confirmed",
+    "confirm",
+    "accepted",
+    "accept",
+    "executed",
+    "execute",
+}
 
 
 def is_reviewing(data: Any) -> bool:
     """True when the result names a review that is still waiting."""
-
-    if _raw_review_id(data) is None:
-        return False
 
     return _state_name(data) in REVIEW_WAIT_STATES
 
@@ -381,11 +416,38 @@ def _decision_text(data: Any) -> str:
     return " ".join(parts)
 
 
+def _decision_words(decision: str) -> set[str]:
+    text = decision.replace("_", " ").replace("-", " ")
+
+    return {word for word in text.split() if word}
+
+
+def _decision_denied(decision: str) -> bool:
+    if "not approved" in decision or "not_approved" in decision:
+        return True
+
+    return bool(_decision_words(decision) & _REVIEW_DENIED_WORDS)
+
+
+def _decision_approved(decision: str) -> bool:
+    return bool(_decision_words(decision) & _REVIEW_APPROVED_WORDS)
+
+
 def review_state_outcome(data: Any) -> str:
-    """Outcome of one review poll: waiting, approved, denied or unknown."""
+    """Outcome of one review poll.
+
+    ``waiting``: the prompt is still shown (``reviewing``, ``paused`` and
+    other prompt states). ``approved``: the action is known to have run.
+    ``denied``: the user denied or cancelled. ``check``: the review is gone
+    without a clear decision, so the caller compares a fresh observation to
+    tell whether the action ran. ``unknown``: anything else.
+    """
 
     state = _state_name(data)
     decision = _decision_text(data)
+
+    if _decision_denied(decision):
+        return "denied"
 
     if state in REVIEW_WAIT_STATES:
         return "waiting"
@@ -393,31 +455,17 @@ def review_state_outcome(data: Any) -> str:
     if state in REVIEW_DENIED_STATES:
         return "denied"
 
-    if state in REVIEW_APPROVED_STATES:
-        return "approved"
-
     if state in NOT_APPROVED_STATES:
         return "denied"
 
-    if decision:
-        if any(
-            word in decision
-            for word in (
-                "den",
-                "reject",
-                "cancel",
-                "declin",
-                "refus",
-                "abort",
-            )
-        ):
-            return "denied"
+    if _decision_approved(decision):
+        return "approved"
 
-        if any(
-            word in decision
-            for word in ("approv", "confirm", "accept", "execut")
-        ):
-            return "approved"
+    if state in REVIEW_APPROVED_STATES:
+        return "approved"
+
+    if state in READY_STATES:
+        return "check"
 
     if not state and not decision:
         return "waiting"
