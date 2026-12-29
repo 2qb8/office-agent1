@@ -42,7 +42,7 @@ WINDOWS_DEFAULT_PATH = (
 )
 DESKDIVE_ENV = "DESKDIVE_PATH"
 DESKDIVE_ENV_ALIASES = ("DESKDIVE_PATH", "DESKDIVE_EXE")
-DESKDIVE_MCP_ARGS = ("mcp",)
+DESKDIVE_MCP_ARGS = ("mcp", "--review-policy", "unattended")
 SETTING_PATH = Path("config") / "deskdive.path"
 
 DESKTOP_TOOLS = (
@@ -58,6 +58,8 @@ READY_STATES = {
     "active",
     "ready",
     "executed",
+    "verified",
+    "applied_unverified",
     "running",
     "resumed",
     "idle",
@@ -72,6 +74,39 @@ NOT_APPROVED_STATES = {
     "awaiting_confirmation",
 }
 STOPPED_STATES = {"terminated", "stopped", "stopped_by_user", "halted"}
+
+# DeskDive 0.5.x refuses a step before dispatch with
+# {"state": {"refused": code}}. These codes mean the screen changed or the
+# check was unavailable, so no input was sent: take a new observation and
+# let the model decide again.
+REFRESH_REFUSALS = {
+    "stale_target",
+    "stale_context",
+    "observation_expired",
+    "stream_stalled",
+    "preflight_unavailable",
+    # Typing right after a window opens can miss the focus evidence for its
+    # text field. A new observation after a short wait gives DeskDive a
+    # fresh check; protected fields still refuse with "protected_entry".
+    "entry_evidence_required",
+}
+
+
+def refusal_code(data: Any) -> str:
+    """The refusal code from a DeskDive 0.5.x result, or ''."""
+
+    if not isinstance(data, dict):
+        return ""
+
+    state = data.get("state")
+
+    if isinstance(state, dict):
+        code = state.get("refused")
+
+        if isinstance(code, str) and code.strip():
+            return code.strip().lower()
+
+    return ""
 
 
 class DeskDiveError(RuntimeError):
@@ -1007,6 +1042,16 @@ class DeskDiveBridge:
                     problem,
                     kind=approval_kind(data) if approval_problem(data) else "not_approved",
                     detail=text,
+                )
+
+            refusal = refusal_code(data)
+
+            if refusal:
+                raise DeskDiveError(
+                    f"DeskDive refused the action ({refusal}); "
+                    "no input was sent.",
+                    kind="refused",
+                    detail=refusal,
                 )
 
             raise DeskDiveError(

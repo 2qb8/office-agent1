@@ -44,6 +44,7 @@ from typing import Any, Mapping
 
 from agent import cost, router
 from agent.deskdive import (
+    REFRESH_REFUSALS,
     DeskDiveBridge,
     DeskDiveError,
     DeskReviewPending,
@@ -51,6 +52,15 @@ from agent.deskdive import (
 )
 
 DEFAULT_MAX_STEPS = 12
+MAX_REFRESH_REFUSALS = 3
+MAX_OBSERVE_RETRIES = 3
+# DeskDive 0.5.x refuses a screen read when the foreground window changes
+# while it captures (for example while a new window is still opening).
+# The same call succeeds a moment later.
+_TRANSIENT_OBSERVE_PHRASES = (
+    "foreground changed during capture",
+    "desktop unavailable",
+)
 DEFAULT_REVIEW_TIMEOUT = 120.0
 REVIEW_TIMEOUT_ENV = "DESK_REVIEW_TIMEOUT"
 DEFAULT_REVIEW_POLL = 1.0
@@ -345,6 +355,14 @@ def is_session_busy_error(message: Any) -> bool:
     text = " ".join(str(message or "").lower().split())
 
     return any(phrase in text for phrase in _REVIEW_BUSY_PHRASES)
+
+
+def is_transient_observe_error(message: Any) -> bool:
+    """True when a screen read failed only because the screen changed."""
+
+    text = " ".join(str(message or "").lower().split())
+
+    return any(phrase in text for phrase in _TRANSIENT_OBSERVE_PHRASES)
 
 
 def _observe_after_review(
@@ -1169,6 +1187,7 @@ def run_desk_task(
     steps_done = 0
     screenshots = 0
     pending_observation: dict[str, Any] | None = None
+    refresh_refusals = 0
 
     evidence: list[str] = []
 
@@ -1190,40 +1209,62 @@ def run_desk_task(
                 observation = pending_observation
                 pending_observation = None
             else:
-                try:
-                    observation = active_bridge.observe(
-                        max_size=list(OBSERVE_MAX_SIZE)
-                    )
-                except DeskDiveError as exc:
-                    if not is_session_busy_error(exc):
-                        status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
-                        error = str(exc)
-                        break
+                observation = None
+                observe_failed = False
 
-                    # DeskDive may still be closing the last review prompt.
+                for observe_attempt in range(MAX_OBSERVE_RETRIES + 1):
                     try:
-                        observation, _, busy_error, busy_timeout = (
-                            _observe_after_review(
-                                active_bridge,
-                                review_timeout,
+                        observation = active_bridge.observe(
+                            max_size=list(OBSERVE_MAX_SIZE)
+                        )
+                        break
+                    except DeskDiveError as exc:
+                        if (
+                            is_transient_observe_error(exc)
+                            and observe_attempt < MAX_OBSERVE_RETRIES
+                        ):
+                            time.sleep(0.3 * (observe_attempt + 1))
+                            continue
+
+                        if not is_session_busy_error(exc):
+                            status = STATUS_BY_KIND.get(
+                                exc.kind,
+                                "deskdive_error",
                             )
-                        )
-                    except DeskDiveError as retry_exc:
-                        status = STATUS_BY_KIND.get(
-                            retry_exc.kind,
-                            "deskdive_error",
-                        )
-                        error = str(retry_exc)
+                            error = str(exc)
+                            observe_failed = True
+                            break
+
+                        # DeskDive may still be closing the last review prompt.
+                        try:
+                            observation, _, busy_error, busy_timeout = (
+                                _observe_after_review(
+                                    active_bridge,
+                                    review_timeout,
+                                )
+                            )
+                        except DeskDiveError as retry_exc:
+                            status = STATUS_BY_KIND.get(
+                                retry_exc.kind,
+                                "deskdive_error",
+                            )
+                            error = str(retry_exc)
+                            observe_failed = True
+                            break
+
+                        if busy_timeout or observation is None:
+                            status = "deskdive_error"
+                            error = (
+                                "DeskDive kept rejecting the screen read "
+                                "because the session was still busy"
+                                + (f": {busy_error}" if busy_error else "")
+                            )
+                            observe_failed = True
+                            break
                         break
 
-                    if busy_timeout or observation is None:
-                        status = "deskdive_error"
-                        error = (
-                            "DeskDive kept rejecting the screen read because "
-                            "the session was still busy"
-                            + (f": {busy_error}" if busy_error else "")
-                        )
-                        break
+                if observe_failed:
+                    break
 
             steps_done = step
             image_b64 = str(observation.get("image_base64") or "")
@@ -1529,6 +1570,29 @@ def run_desk_task(
                     )
                     break
             except DeskDiveError as exc:
+                refresh_refusals += 1
+
+                if (
+                    exc.kind == "refused"
+                    and exc.detail in REFRESH_REFUSALS
+                    and refresh_refusals <= MAX_REFRESH_REFUSALS
+                ):
+                    # The screen changed before DeskDive sent any input.
+                    # Read the screen again and let the model decide anew.
+                    history.append(
+                        {
+                            "step": step,
+                            "action": action,
+                            "ok": False,
+                            "kind": exc.kind,
+                            "status": exc.detail,
+                            "retry": True,
+                            "error": str(exc),
+                        }
+                    )
+                    time.sleep(0.3 * refresh_refusals)
+                    continue
+
                 status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
                 error = str(exc)
                 history.append(

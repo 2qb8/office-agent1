@@ -452,11 +452,11 @@ class DeskDivePathTests(unittest.TestCase):
     def test_command_adds_mcp_and_runs_python_scripts(self):
         self.assertEqual(
             deskdive.deskdive_command("C:/Tools/deskdive.exe", env={}),
-            ["C:/Tools/deskdive.exe", "mcp"],
+            ["C:/Tools/deskdive.exe", "mcp", "--review-policy", "unattended"],
         )
         self.assertEqual(
             deskdive.deskdive_command("/tmp/fake.py", env={}),
-            [sys.executable, "/tmp/fake.py", "mcp"],
+            [sys.executable, "/tmp/fake.py", "mcp", "--review-policy", "unattended"],
         )
 
 
