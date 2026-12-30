@@ -73,7 +73,7 @@ def main() -> int:
         f"pages without text: {empty})"
     )
     print(
-        f"Pictures: {len(methodic['images'])} sent to the vision model "
+        f"Pictures: {methodic['images']} sent to the vision model "
         f"(vision: {'yes' if result['vision'] else 'no'}), "
         f"pages needing a person: {needs}"
     )

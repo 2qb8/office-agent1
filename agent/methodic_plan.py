@@ -133,6 +133,57 @@ Cyrillic letters. Do not translate, shorten or normalise them.
 states a value, write the value itself. A step with no concrete value has \
 "values": [].
 
+WORD AND EXCEL VALUES (deliverable docx_report or xlsx_workbook)
+- For these two deliverables the result file is written by a Python builder
+  from "values". Write every value of a step that names the .docx or .xlsx
+  file as one directive "ключ: значение" in Russian, one directive per
+  list item. The text after the colon is copied into the file unchanged, so
+  keep the methodic's exact texts, numbers, formulas and names.
+- Word directives (examples):
+  "заголовок 1: Введение" (heading level 1..3), "заголовок 2: Название 1 пункта",
+  "титул: МИНИСТЕРСТВО НАУКИ ..." (centred title-page line),
+  "абзац: текст абзаца", "жирный: текст", "курсив: текст",
+  "выравнивание: по центру", "шрифт: Times New Roman", "размер: 14",
+  "межстрочный интервал: 1.5", "поле слева: 3 см", "поле сверху: 2 см",
+  "ориентация: альбомная" (new section; "книжная" for portrait),
+  "разрыв страницы", "оглавление: да",
+  "колонтитул: Ф.И.О. студента, № группы", "нижний колонтитул: текст",
+  "номера страниц: да", "номер на титуле: нет",
+  "список 1: пункт; пункт" (numbered list level 1..3),
+  "маркированный список: a; b", "таблица: a;b;c | d;e;f" (rows; cells),
+  "рисунок: имя_файла.png", "подпись: текст", "источник: текст".
+  A plain value without a directive becomes a normal paragraph.
+- Excel directives (examples):
+  "лист: Типы данных" (create or select the sheet; later cells go there),
+  "ячейка A1: Текст", "число B2: 15", "формула B5: =СУММ(B2:B4)",
+  "формат B2: денежный" ("денежный", "процент", "дата" or a format code),
+  "ширина A: 20", "ширина A:C: 20", "объединить A1:C1", "границы A1:C5",
+  "полужирный A1:C1", "курсив A1", "размер A1: 14", "шрифт A1: Arial",
+  "перенос слов A1:C1", "выравнивание A1:C1: по центру", "заливка A1:C1: #FFFFCC",
+  "диаграмма: гистограмма; данные B2:B6; категории A2:A6; заголовок Выручка",
+  "верхний колонтитул: текст", "нижний колонтитул: дата".
+  Charts: "гистограмма", "круговая", "график", "линейчатая", "с областями".
+- Do not write code, macros or commands for Word/Excel; only these directives.
+- When the methodic says to save the file under the name
+  "Лаб№ Фамилия студента № группы", use the placeholder name
+  "Лаб<N> Фамилия студента № группы.docx" (or .xlsx), where <N> is the lab
+  number from the methodic title (Лаб 11 -> Лаб11 ...), in output_files. Add
+  the value "заполнить: Фамилия студента, № группы" to the step that creates
+  the file. Never invent a real student name or group.
+- For docx_report and xlsx_workbook output_files holds exactly that one final
+  file. Do not list intermediate or old-version names the methodic mentions
+  inside its tasks (for example file1.xls): the builder writes the single
+  final .docx or .xlsx file.
+- In Excel steps write every number with "число <адрес>: <значение>", every
+  formula with "формула <адрес>: =...", and text with "ячейка <адрес>: ...".
+  Put each directive into the cell address the methodic table gives for it.
+  Formats: "формат <адрес>: денежный" (or "процент", "дата", 0.00).
+  Charts: "диаграмма: <тип>; данные <диапазон>; категории <диапазон>; заголовок <текст>".
+  A summary row must be a formula such as "формула B10: =СУММ(B5:B9)".
+- In Word steps put the sub-items of a multilevel list at their own level:
+  top items with "список 1: ...", their sub-items with "список 2: ..." and
+  "список 3: ...".
+
 PICTURES
 - For each picture marked "Изображение k: страница N." that belongs to a \
 step, describe in that step's "details" what the picture shows, in Russian \

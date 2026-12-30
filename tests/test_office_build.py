@@ -1,0 +1,764 @@
+"""Tests for the Word/Excel builders, their checks and the desk routing."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from docx import Document
+from openpyxl import Workbook, load_workbook
+from PIL import Image
+
+from agent import auto_check, desk_agent, office_build
+from tests.test_auto_check import FakeBridge, FakeVisionLLM, write_job
+
+DOCX_NAME = "Лаб11 Фамилия студента № группы.docx"
+XLSX_NAME = "Лаб13 Фамилия студента № группы.xlsx"
+
+DOCX_VALUES = [
+    "заполнить: Фамилия студента, № группы",
+    "шрифт: Times New Roman",
+    "размер: 12",
+    "межстрочный интервал: 1.5",
+    "поле слева: 3 см",
+    "поле сверху: 2 см",
+    "титул: МИНИСТЕРСТВО НАУКИ И ВЫСШЕГО ОБРАЗОВАНИЯ РОССИЙСКОЙ ФЕДЕРАЦИИ",
+    "разрыв страницы",
+    "заголовок 1: СОДЕРЖАНИЕ",
+    "оглавление: да",
+    "разрыв страницы",
+    "заголовок 1: ВВЕДЕНИЕ",
+    "абзац: Текст введения.",
+    "жирный: Важная строка",
+    "курсив: Курсивная строка",
+    "выравнивание: по центру",
+    "заголовок 1: Часть 1",
+    "заголовок 2: Название 1 пункта",
+    "список 1: Наименование организации",
+    "список 1: Адрес",
+    "список 2: Финансы",
+    "список 3: Материальные затраты",
+    "маркированный список: По основным средствам; По нематериальным активам",
+    "таблица: Заголовок 1;Заголовок 2 | Ячейка 1;Ячейка 2",
+    "колонтитул: Ф.И.О. студента, № группы",
+    "номера страниц: да",
+    "номер на титуле: нет",
+    "ориентация: альбомная",
+    "рисунок: pic.png",
+    "подпись: Рисунок 1 - Иллюстрация",
+    "ориентация: книжная",
+    "заголовок 1: ЗАКЛЮЧЕНИЕ",
+    "заголовок 1: ЛИТЕРАТУРА",
+    "источник: Иванов И.И. Книга. 2020",
+    "Простой текст без директивы",
+    DOCX_NAME,
+]
+
+XLSX_VALUES = [
+    "заполнить: Фамилия студента, № группы",
+    "лист: Типы данных",
+    "ячейка A1: Текст",
+    "число B2: 15",
+    "формула B5: =СУММ(B2:B4)",
+    "формат B2: денежный",
+    "ширина A: 20",
+    "ширина B:C: 12",
+    "объединить A3:C3",
+    "границы A1:C4",
+    "полужирный A1:C1",
+    "курсив D1",
+    "размер A1:C1: 14",
+    "шрифт A1: Arial",
+    "цвет шрифта D1: #FF0000",
+    "перенос слов A1:C1",
+    "выравнивание A1:C1: по центру",
+    "заливка A1:C1: #FFFFCC",
+    "верхний колонтитул: Иванов",
+    "нижний колонтитул: дата",
+    "лист: Зарплата",
+    "ячейка A1: Оклад",
+    "число B2: 35000",
+    "число B3: 28000",
+    "формула B4: =СУММ(B2:B3)",
+    "лист: Графики",
+    "ячейка A1: Филиал",
+    "ячейка B1: Выручка",
+    "ячейка A2: Центральный",
+    "число B2: 25000",
+    "ячейка A3: Октябрьский",
+    "число B3: 33000",
+    "диаграмма: гистограмма; данные B2:B3; категории A2:A3; заголовок Выручка филиалов",
+    "диаграмма: круговая; данные B2:B3; заголовок Доли",
+    "лишняя строка без директивы",
+    XLSX_NAME,
+]
+
+
+def docx_plan(name: str = DOCX_NAME, values: list[str] | None = None) -> dict:
+    return {
+        "title": "Создание большого документа",
+        "deliverable": "docx_report",
+        "tasks": ["Создайте документ Word."],
+        "output_files": [name],
+        "check_criteria": [
+            "Документ должен содержать автоматическое оглавление",
+            "Верхний колонтитул с текстом «Ф.И.О. студента, № группы»",
+            "Оформление должно быть аккуратным",
+        ],
+        "steps": [
+            {
+                "step": 1,
+                "action": f"Создание документа {name}",
+                "details": "Титульный лист, разделы, список, рисунок.",
+                "values": list(DOCX_VALUES if values is None else values),
+                "needs_person": False,
+            }
+        ],
+    }
+
+
+def xlsx_plan(name: str = XLSX_NAME, values: list[str] | None = None) -> dict:
+    return {
+        "title": "Таблицы в Excel",
+        "deliverable": "xlsx_workbook",
+        "tasks": ["Создайте книгу Excel."],
+        "output_files": [name],
+        "check_criteria": [
+            "Наличие четырех листов: Типы данных, Автозаполнение, Зарплата, Графики",
+            "Наличие формул и расчетов",
+            "Наличие диаграмм",
+        ],
+        "steps": [
+            {
+                "step": 1,
+                "action": f"Создание книги {name}",
+                "details": "Листы, ячейки, формулы, диаграммы.",
+                "values": list(XLSX_VALUES if values is None else values),
+                "needs_person": False,
+            }
+        ],
+    }
+
+
+def write_office_job(job: Path, plan: dict) -> Path:
+    job = write_job(job, plan)
+
+    if office_build.is_docx(plan["output_files"][0]):
+        (job / "inputs").mkdir(exist_ok=True)
+        Image.new("RGB", (80, 60), (200, 30, 30)).save(job / "inputs" / "pic.png")
+
+    return job
+
+
+class DirectiveParserTests(unittest.TestCase):
+    def test_docx_directives(self) -> None:
+        cases = {
+            "заголовок 2: Название 1 пункта": {"op": "heading", "level": 2, "text": "Название 1 пункта"},
+            "титул: Барнаул 2022": {"op": "title_line", "text": "Барнаул 2022"},
+            "шрифт: Times New Roman": {"op": "font", "name": "Times New Roman"},
+            "размер: 14": {"op": "size", "pt": 14.0},
+            "поле слева: 3 см": {"op": "margin", "side": "left", "cm": 3.0},
+            "ориентация: альбомная": {"op": "orientation", "value": "landscape"},
+            "оглавление: да": {"op": "toc"},
+            "номера страниц: да": {"op": "page_numbers"},
+            "номер на титуле: нет": {"op": "first_page_diff"},
+            "колонтитул: Ф.И.О. студента, № группы": {"op": "header", "text": "Ф.И.О. студента, № группы"},
+            "список 2: Финансы; Производство": {"op": "list", "level": 2, "items": ["Финансы", "Производство"]},
+            "таблица: A;B | C;D": {"op": "table", "rows": [["A", "B"], ["C", "D"]]},
+            "рисунок: image.png": {"op": "image", "path": "image.png"},
+            "заполнить: Фамилия студента, № группы": {"op": "needs_fill", "text": "Фамилия студента, № группы"},
+        }
+
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(office_build.parse_docx_value(value), expected)
+
+        self.assertIsNone(office_build.parse_docx_value("Просто текст"))
+        self.assertEqual(office_build.parse_docx_value("разрыв страницы"), {"op": "page_break"})
+
+    def test_xlsx_directives(self) -> None:
+        cases = {
+            "лист: Типы данных": {"op": "sheet", "name": "Типы данных"},
+            "ячейка A1: Текст": {"op": "cell", "address": "A1", "text": "Текст"},
+            "ячейка a1: Текст": {"op": "cell", "address": "A1", "text": "Текст"},
+            "число B2: 15": {"op": "number", "address": "B2", "value": 15},
+            "формула B5: =СУММ(B2:B4)": {"op": "formula", "address": "B5", "formula": "=СУММ(B2:B4)"},
+            "формат B2: денежный": {"op": "format", "range": "B2", "code": "#,##0.00"},
+            "ширина A:C: 12": {"op": "width", "first": "A", "last": "C", "value": 12.0},
+            "объединить A3:C3": {"op": "merge", "range": "A3:C3"},
+            "границы A1:C4": {"op": "border", "range": "A1:C4"},
+            "полужирный A1:C1": {"op": "bold", "range": "A1:C1"},
+            "размер A1:C1: 14": {"op": "font_size", "range": "A1:C1", "pt": 14.0},
+            "шрифт A1: Arial": {"op": "font_name", "range": "A1", "name": "Arial"},
+            "заливка A1:C1: #FFFFCC": {"op": "fill", "range": "A1:C1", "colour": "FFFFCC"},
+            "выравнивание A1:C1: по центру": {"op": "align", "range": "A1:C1", "align": "center", "valign": None},
+        }
+
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(office_build.parse_xlsx_value(value), expected)
+
+        chart = office_build.parse_xlsx_value(
+            "диаграмма: гистограмма; данные B2:B6; категории A2:A6; заголовок Выручка"
+        )
+        self.assertEqual(
+            chart,
+            {
+                "op": "chart",
+                "chart": "bar",
+                "data": "B2:B6",
+                "categories": "A2:A6",
+                "title": "Выручка",
+            },
+        )
+        self.assertIsNone(office_build.parse_xlsx_value("ячейקה C4: Аванс"))
+        self.assertIsNone(office_build.parse_xlsx_value("просто текст"))
+
+
+class DocxBuilderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_docx_builder_writes_every_directive(self) -> None:
+        inputs = self.root / "inputs"
+        inputs.mkdir()
+        Image.new("RGB", (80, 60), (200, 30, 30)).save(inputs / "pic.png")
+        job = write_office_job(self.root / "doc", docx_plan())
+
+        result = office_build.build_job(job)
+
+        self.assertEqual(result["route"], "python_builder")
+        self.assertEqual(result["files"], [DOCX_NAME])
+        self.assertEqual(result["built_steps"], [1])
+        self.assertIn("Фамилия студента", result["needs_fill"])
+        self.assertIn("№ группы", result["needs_fill"])
+        entry = result["steps"][0]
+        self.assertEqual(entry["status"], "built")
+        self.assertEqual(entry["notes"], [])
+        self.assertEqual(
+            [item["reason"] for item in entry["skipped"]], ["output file name"]
+        )
+        self.assertTrue((job / "build.json").is_file())
+
+        doc = Document(str(job / "output" / DOCX_NAME))
+        texts = [paragraph.text for paragraph in doc.paragraphs]
+        styles = {p.text: p.style.name for p in doc.paragraphs}
+
+        self.assertEqual(styles["СОДЕРЖАНИЕ"], "Heading 1")
+        self.assertEqual(styles["Название 1 пункта"], "Heading 2")
+        self.assertEqual(styles["ВВЕДЕНИЕ"], "Heading 1")
+        self.assertEqual(styles["ЗАКЛЮЧЕНИЕ"], "Heading 1")
+        self.assertIn("Текст введения.", texts)
+        self.assertIn("Важная строка", texts)
+        self.assertIn("Курсивная строка", texts)
+        self.assertIn("Простой текст без директивы", texts)
+        self.assertIn("Источник".replace("Источник", "Иванов И.И. Книга. 2020"), texts)
+        self.assertIn("Рисунок 1 - Иллюстрация", texts)
+        self.assertEqual(doc.styles["Normal"].font.name, "Times New Roman")
+        self.assertEqual(doc.styles["Normal"].font.size.pt, 12)
+
+        bold = next(p for p in doc.paragraphs if p.text == "Важная строка")
+        self.assertTrue(bold.runs[0].bold)
+        italic = next(p for p in doc.paragraphs if p.text == "Курсивная строка")
+        self.assertTrue(italic.runs[0].italic)
+        aligned = next(p for p in doc.paragraphs if p.text == "Курсивная строка")
+        self.assertEqual(str(aligned.alignment).split()[0], "CENTER")
+
+        list_styles = {
+            p.text: p.style.name
+            for p in doc.paragraphs
+            if p.style.name.lower().startswith("list")
+        }
+        self.assertEqual(list_styles["Наименование организации"], "List Number")
+        self.assertEqual(list_styles["Финансы"], "List Number 2")
+        self.assertEqual(list_styles["Материальные затраты"], "List Number 3")
+        self.assertEqual(list_styles["По основным средствам"], "List Bullet")
+
+        self.assertEqual(len(doc.tables), 1)
+        table = doc.tables[0]
+        self.assertEqual(len(table.rows), 2)
+        self.assertEqual(len(table.columns), 2)
+        self.assertEqual(table.cell(1, 1).text, "Ячейка 2")
+
+        sections = doc.sections
+        self.assertGreaterEqual(len(sections), 3)
+        self.assertAlmostEqual(sections[0].left_margin.cm, 3.0, places=1)
+        self.assertAlmostEqual(sections[0].top_margin.cm, 2.0, places=1)
+        self.assertTrue(sections[0].different_first_page_header_footer)
+        self.assertIn("Ф.И.О. студента, № группы", sections[0].header.paragraphs[0].text)
+        self.assertEqual(
+            str(sections[0].orientation).split(".")[-1].split(" ")[0], "PORTRAIT"
+        )
+        self.assertEqual(
+            str(sections[1].orientation).split(".")[-1].split(" ")[0], "LANDSCAPE"
+        )
+        self.assertEqual(
+            str(sections[-1].orientation).split(".")[-1].split(" ")[0], "PORTRAIT"
+        )
+
+        xml = doc.element.body.xml
+        self.assertIn("TOC", xml)
+        self.assertIn('w:type="page"', xml)
+        self.assertIn("PAGE", sections[0].footer._element.xml)
+        self.assertEqual(len(doc.inline_shapes), 1)
+
+    def test_missing_picture_is_a_note_not_silent(self) -> None:
+        job = write_job(self.root / "nopic", docx_plan())
+        values = ["заголовок 1: Введение", "рисунок: image.png"]
+
+        result = office_build.build_job(job, docx_plan(values=values))
+
+        entry = result["steps"][0]
+        self.assertEqual(entry["status"], "built")
+        self.assertTrue(any("рисунок не найден" in note for note in entry["notes"]))
+        self.assertEqual(entry["skipped"][0]["value"], "рисунок: image.png")
+        self.assertEqual(entry["applied"], 1)
+
+    def test_picture_outside_inputs_is_refused(self) -> None:
+        job = write_office_job(self.root / "outside", docx_plan())
+        outside = self.root / "outside" / "output" / "pic.png"
+        Image.new("RGB", (40, 30), (0, 0, 0)).save(outside)
+        values = [
+            "заголовок 1: Введение",
+            r"рисунок: ..\output\pic.png",
+            "рисунок: " + str(outside),
+        ]
+
+        result = office_build.build_job(job, docx_plan(values=values))
+
+        entry = result["steps"][0]
+        self.assertEqual(entry["applied"], 1)
+        self.assertEqual(len(entry["skipped"]), 2)
+        self.assertTrue(all("нужно только имя файла" in item["reason"] for item in entry["skipped"]))
+        doc = Document(str(job / "output" / DOCX_NAME))
+        self.assertEqual(len(doc.inline_shapes), 0)
+
+    def test_needs_person_step_is_skipped_and_reported(self) -> None:
+        plan = docx_plan(values=["заголовок 1: Введение"])
+        plan["steps"].append(
+            {
+                "step": 2,
+                "action": f"Добавить список литературы в {DOCX_NAME}",
+                "details": "Рисунок не прочитан.",
+                "values": ["абзац: Источник 1"],
+                "needs_person": True,
+            }
+        )
+        job = write_job(self.root / "person", plan)
+
+        result = office_build.build_job(job, plan)
+
+        self.assertEqual(result["steps"][1]["status"], "skipped")
+        self.assertEqual(result["steps"][1]["reason"], "needs_person")
+        self.assertEqual(result["built_steps"], [1])
+
+    def test_step_without_file_name_uses_the_single_office_output(self) -> None:
+        plan = docx_plan(values=["заголовок 1: Введение"])
+        plan["steps"][0]["action"] = "Подготовка документа"
+        plan["steps"][0]["details"] = "Собрать документ по методичке"
+
+        self.assertEqual(
+            office_build.step_target(plan["steps"][0], [DOCX_NAME], "docx_report"),
+            DOCX_NAME,
+        )
+        self.assertEqual(
+            office_build.step_target(plan["steps"][0], ["other.docx", DOCX_NAME], "docx_report"),
+            None,
+        )
+
+
+class XlsxBuilderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_xlsx_builder_writes_every_directive(self) -> None:
+        job = write_job(self.root / "book", xlsx_plan())
+
+        result = office_build.build_job(job)
+
+        self.assertEqual(result["files"], [XLSX_NAME])
+        entry = result["steps"][0]
+        self.assertEqual(entry["status"], "built")
+        self.assertEqual(entry["applied"], len(XLSX_VALUES) - 2)
+        self.assertEqual(
+            [item["value"] for item in entry["skipped"]],
+            ["лишняя строка без директивы", XLSX_NAME],
+        )
+        self.assertIn("Фамилия студента", result["needs_fill"])
+
+        workbook = load_workbook(str(job / "output" / XLSX_NAME))
+        self.assertEqual(
+            [ws.title for ws in workbook.worksheets],
+            ["Типы данных", "Зарплата", "Графики"],
+        )
+        self.assertEqual(
+            [ws.title for ws in workbook.chartsheets],
+            ["Диаграмма 1", "Диаграмма 2"],
+        )
+        sheet = workbook["Типы данных"]
+        self.assertEqual(sheet["A1"].value, "Текст")
+        self.assertEqual(sheet["B2"].value, 15)
+        self.assertEqual(sheet["B5"].value, "=СУММ(B2:B4)")
+        self.assertEqual(sheet["B2"].number_format, "#,##0.00")
+        self.assertAlmostEqual(sheet.column_dimensions["A"].width, 20.0, places=1)
+        self.assertAlmostEqual(sheet.column_dimensions["B"].width, 12.0, places=1)
+        self.assertAlmostEqual(sheet.column_dimensions["C"].width, 12.0, places=1)
+        self.assertIn("A3:C3", [str(item) for item in sheet.merged_cells.ranges])
+        self.assertTrue(sheet["A1"].font.bold)
+        self.assertEqual(sheet["A1"].font.name, "Arial")
+        self.assertEqual(sheet["A1"].font.size, 14)
+        self.assertTrue(sheet["A1"].alignment.wrap_text)
+        self.assertEqual(sheet["A1"].alignment.horizontal, "center")
+        self.assertTrue(sheet["A1"].border.left.style)
+        self.assertEqual(sheet["A1"].fill.start_color.rgb[-6:], "FFFFCC")
+        self.assertTrue(sheet["D1"].font.italic)
+        self.assertEqual(sheet["D1"].font.color.rgb[-6:], "FF0000")
+        self.assertIn("Иванов", sheet.oddHeader.center.text)
+        self.assertEqual(sheet.oddFooter.center.text, "&D")
+
+        salary = workbook["Зарплата"]
+        self.assertEqual(salary["B4"].value, "=СУММ(B2:B3)")
+
+        charts = []
+        for chartsheet in workbook.chartsheets:
+            for chart in chartsheet._charts:
+                charts.append(type(chart).__name__)
+        self.assertEqual(charts, ["BarChart", "PieChart"])
+
+    def test_building_the_same_job_twice_keeps_every_sheet(self) -> None:
+        job = write_office_job(self.root / "twice", xlsx_plan())
+
+        office_build.build_job(job, xlsx_plan())
+        result = office_build.build_job(job, xlsx_plan())
+
+        self.assertEqual(result["files"], [XLSX_NAME])
+        workbook = load_workbook(str(job / "output" / XLSX_NAME))
+        self.assertEqual(
+            [ws.title for ws in workbook.worksheets],
+            ["Типы данных", "Зарплата", "Графики"],
+        )
+        self.assertEqual(workbook["Типы данных"]["A1"].value, "Текст")
+        self.assertEqual(workbook["Зарплата"]["B4"].value, "=СУММ(B2:B3)")
+
+    def test_typo_directive_is_recorded_not_silent(self) -> None:
+        job = write_job(self.root / "typo", xlsx_plan())
+        values = ["лист: Л", "ячейка A1: Оклад", "ячейקה C4: Аванс"]
+
+        result = office_build.build_job(job, xlsx_plan(values=values))
+
+        entry = result["steps"][0]
+        self.assertEqual(entry["applied"], 2)
+        self.assertEqual(
+            [item["value"] for item in entry["skipped"]], ["ячейקה C4: Аванс"]
+        )
+
+
+class OfficeCheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def build_and_check(self, name: str, plan: dict) -> tuple[Path, dict]:
+        job = write_office_job(self.root / name, plan)
+        office_build.build_job(job, plan)
+        auto_check.generate_check(job)
+        return job, auto_check.run_check(job)
+
+    def test_docx_check_passes_and_reports_uncheckable_criterion(self) -> None:
+        job, result = self.build_and_check("doc", docx_plan())
+
+        self.assertEqual(result["status"], "pass", result["failures"])
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["not_checked"], 1)
+        self.assertEqual(
+            result["not_checked_items"], ["Оформление должно быть аккуратным"]
+        )
+        script = (job / "check_generated.py").read_text(encoding="utf-8")
+        self.assertIn("heading 1 «ВВЕДЕНИЕ» present", script)
+        self.assertIn("field TOC present", script)
+        self.assertIn("field PAGE present", script)
+        self.assertIn("page orientation landscape", script)
+        self.assertIn("list level 3 has «Материальные затраты»", script)
+        self.assertIn("table 2x2 present", script)
+        self.assertIn("header has «Ф.И.О. студента, № группы»", script)
+        self.assertIn("picture present", script)
+        self.assertIn("font Times New Roman used", script)
+        self.assertIn("font size 12.0 pt used", script)
+        self.assertIn("left margin 3.0 cm", script)
+
+    def test_docx_faults_are_caught(self) -> None:
+        job, result = self.build_and_check("docfault", docx_plan())
+        self.assertEqual(result["status"], "pass")
+
+        path = job / "output" / DOCX_NAME
+
+        def save_with_change(change) -> dict:
+            doc = Document(str(path))
+            change(doc)
+            doc.save(str(path))
+            return auto_check.run_check(job)
+
+        def remove_heading(doc) -> None:
+            for paragraph in doc.paragraphs:
+                if paragraph.text == "ВВЕДЕНИЕ":
+                    paragraph.style = doc.styles["Normal"]
+
+        failed = save_with_change(remove_heading)
+        self.assertEqual(failed["status"], "fail")
+        self.assertTrue(
+            any("heading 1 «ВВЕДЕНИЕ»" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+
+        def remove_toc(doc) -> None:
+            for paragraph in doc.paragraphs:
+                for run in list(paragraph.runs):
+                    if "TOC" in run._r.xml:
+                        run._r.getparent().remove(run._r)
+
+        failed = save_with_change(remove_toc)
+        self.assertTrue(
+            any("field TOC" in item for item in failed["failures"]), failed["failures"]
+        )
+
+        def remove_header(doc) -> None:
+            doc.sections[0].header.paragraphs[0].text = ""
+
+        failed = save_with_change(remove_header)
+        self.assertTrue(
+            any("header has" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+
+        def change_font(doc) -> None:
+            for style_name in ("Normal", "Heading 1", "Heading 2", "Heading 3"):
+                doc.styles[style_name].font.name = "Arial"
+
+            paragraphs = list(doc.paragraphs)
+
+            for table in doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        paragraphs.extend(cell.paragraphs)
+
+            for paragraph in paragraphs:
+                for run in paragraph.runs:
+                    run.font.name = "Arial"
+
+        failed = save_with_change(change_font)
+        self.assertTrue(
+            any("font Times New Roman used" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+
+    def test_xlsx_check_passes_and_reports_criteria(self) -> None:
+        job, result = self.build_and_check("book", xlsx_plan())
+
+        self.assertEqual(result["status"], "pass", result["failures"])
+        self.assertEqual(result["not_checked"], 0)
+        script = (job / "check_generated.py").read_text(encoding="utf-8")
+        self.assertIn("sheet «Зарплата» present", script)
+        self.assertIn("cell Типы данных!A1 = «Текст»", script)
+        self.assertIn("cell Типы данных!B2 = 15", script)
+        self.assertIn("cell Типы данных!B5 formula =СУММ(B2:B4)", script)
+        self.assertIn("number format #,##0.00", script)
+        self.assertIn("merged", script)
+        self.assertIn("has borders", script)
+        self.assertIn("bold", script)
+        self.assertIn("chart bar «Выручка филиалов» present", script)
+        self.assertIn("chart pie", script)
+        self.assertIn("footer has «дата»", script)
+
+    def test_xlsx_faults_are_caught(self) -> None:
+        job, result = self.build_and_check("bookfault", xlsx_plan())
+        self.assertEqual(result["status"], "pass")
+
+        path = job / "output" / XLSX_NAME
+
+        def save_with_change(change) -> dict:
+            workbook = load_workbook(str(path))
+            change(workbook)
+            workbook.save(str(path))
+            return auto_check.run_check(job)
+
+        failed = save_with_change(lambda wb: wb["Типы данных"].__setitem__("B5", "=СУММ(B2:B3)"))
+        self.assertTrue(
+            any("formula =СУММ(B2:B4)" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+
+        failed = save_with_change(lambda wb: wb.remove(wb["Зарплата"]))
+        self.assertTrue(
+            any("sheet «Зарплата»" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+
+        def change_format(wb) -> None:
+            wb["Типы данных"]["B2"].number_format = "General"
+
+        failed = save_with_change(change_format)
+        self.assertTrue(
+            any("number format #,##0.00" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+
+        def change_number(wb) -> None:
+            wb["Типы данных"]["B2"] = 16
+
+        failed = save_with_change(change_number)
+        self.assertTrue(
+            any("cell Типы данных!B2 = 15" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+
+        def unmerge(wb) -> None:
+            wb["Типы данных"].unmerge_cells("A3:C3")
+
+        failed = save_with_change(unmerge)
+        self.assertTrue(
+            any("A3:C3 merged" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+
+        def unstyle(wb) -> None:
+            from openpyxl.styles import Font
+
+            wb["Типы данных"]["A1"].font = Font(name="Calibri", size=11)
+
+        failed = save_with_change(unstyle)
+        self.assertTrue(
+            any("bold" in item for item in failed["failures"]), failed["failures"]
+        )
+
+        def remove_charts(wb) -> None:
+            for sheet in list(wb.chartsheets):
+                wb.remove(sheet)
+
+        failed = save_with_change(remove_charts)
+        self.assertTrue(
+            any("chart bar" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+
+    def test_needs_person_step_values_are_not_demanded_by_the_check(self) -> None:
+        plan = docx_plan(values=["заголовок 1: Введение"])
+        plan["steps"].append(
+            {
+                "step": 2,
+                "action": f"Добавить литературу в {DOCX_NAME}",
+                "details": "Страница не прочитана.",
+                "values": ["абзац: Источник 1"],
+                "needs_person": True,
+            }
+        )
+        job, result = self.build_and_check("person", plan)
+
+        self.assertEqual(result["status"], "pass", result["failures"])
+        self.assertEqual(
+            result["needs_person_items"], ["2. Добавить литературу в " + DOCX_NAME]
+        )
+        script = (job / "check_generated.py").read_text(encoding="utf-8")
+        self.assertNotIn("Источник 1", script)
+
+
+class DeskRoutingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def run_loop(self, job: Path, llm, bridge, max_steps: int = 6) -> dict:
+        return desk_agent.run_desk_task(
+            job, "Сделай работу", max_steps=max_steps, bridge=bridge, llm=llm
+        )
+
+    def test_office_plan_is_built_without_screen_or_model_calls(self) -> None:
+        for name, plan, builder in (
+            ("docroute", docx_plan(), "docx"),
+            ("xlroute", xlsx_plan(), "xlsx"),
+        ):
+            with self.subTest(builder=builder):
+                job = write_office_job(self.root / name, plan)
+                llm = FakeVisionLLM('{"action":"done","summary":"ok"}')
+                bridge = FakeBridge()
+
+                result = self.run_loop(job, llm, bridge)
+
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(result["status"], "done")
+                self.assertEqual(len(llm.calls), 0)
+                self.assertEqual(bridge.started, 0)
+                self.assertEqual(len(bridge.acts), 0)
+                self.assertEqual(result["build"]["route"], "python_builder")
+                self.assertEqual(
+                    result["build"]["files"], [plan["output_files"][0]]
+                )
+                self.assertEqual(
+                    result["history"][0]["route"], "python_builder"
+                )
+                self.assertEqual(result["history"][-1]["action"]["action"], "check")
+                self.assertEqual(result["check"]["rounds"][0]["status"], "pass")
+                self.assertEqual(result["check"]["final"]["status"], "done")
+
+                report = json.loads(
+                    (job / "report.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(report["build"]["route"], "python_builder")
+                self.assertIn("Фамилия студента", report["needs_fill"])
+                self.assertIn("№ группы", report["needs_fill"])
+                log = (job / "run.log").read_text(encoding="utf-8")
+                self.assertIn("Build: route=python_builder", log)
+                self.assertIn("NEEDS FILL: Фамилия студента", log)
+
+    def test_build_failure_is_reported_not_silent(self) -> None:
+        job = write_job(self.root / "buildfail", docx_plan())
+        llm = FakeVisionLLM('{"action":"done","summary":"ok"}')
+        bridge = FakeBridge()
+
+        with unittest.mock.patch.object(
+            office_build, "build_job", side_effect=RuntimeError("disk full")
+        ):
+            result = self.run_loop(job, llm, bridge)
+
+        self.assertEqual(result["build"]["error"], "disk full")
+        self.assertTrue(any(not item["ok"] for item in result["history"]))
+        self.assertEqual(result["status"], "build_failed")
+        self.assertIn("disk full", result["error"])
+        report = json.loads((job / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["build"]["error"], "disk full")
+
+    def test_office_plan_with_screen_step_continues_to_the_loop(self) -> None:
+        plan = docx_plan(values=["заголовок 1: Введение"])
+        plan["steps"].append(
+            {
+                "step": 2,
+                "action": "Открыть документ в Word и проверить вручную",
+                "details": "Убедиться, что оглавление обновляется по F9.",
+                "values": [],
+                "needs_person": False,
+            }
+        )
+        job = write_job(self.root / "mixed", plan)
+        llm = FakeVisionLLM('{"action":"done","summary":"ok"}')
+        bridge = FakeBridge()
+
+        result = self.run_loop(job, llm, bridge)
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(bridge.started, 1)
+        self.assertEqual(result["build"]["route"], "python_builder")
+        actions = [item["action"]["action"] for item in result["history"]]
+        self.assertEqual(actions[0], "build")
+        self.assertIn("done", actions)
+
+
+if __name__ == "__main__":
+    unittest.main()

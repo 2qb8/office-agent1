@@ -35,6 +35,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from agent import office_build
+
 CHECK_MAX_ROUNDS = 3
 CHECK_TIMEOUT_SECONDS = 60
 CHECK_SCRIPT_NAME = "check_generated.py"
@@ -85,6 +87,44 @@ STYLE_NAMES = {
     "bold": "bold text present",
     "italic": "italic text present",
 }
+
+# A criterion of a Word/Excel lab is covered when the plan produced at least
+# one real check of the kind this word names.
+OFFICE_CRITERION_KINDS = (
+    ("оглавлен", "doc_field"),
+    ("содержани", "doc_field"),
+    ("колонтитул", "doc_header"),
+    ("номер страниц", "doc_field"),
+    ("номера страниц", "doc_field"),
+    ("номер", "doc_field"),
+    ("нумерац", "doc_field"),
+    ("ориентац", "doc_orientation"),
+    ("альбомн", "doc_orientation"),
+    ("многоуровнев", "doc_list"),
+    ("список", "doc_list"),
+    ("рисун", "doc_image"),
+    ("изображен", "doc_image"),
+    ("таблиц", "doc_table"),
+    ("формул", "xlsx_formula"),
+    ("расчет", "xlsx_formula"),
+    ("диаграмм", "xlsx_chart"),
+    ("гистограмм", "xlsx_chart"),
+    ("кругов", "xlsx_chart"),
+    ("формат", "xlsx_format"),
+    ("денежн", "xlsx_format"),
+    ("объедин", "xlsx_merged"),
+    ("границ", "xlsx_border"),
+    ("ширин", "xlsx_width"),
+    ("лист", "xlsx_sheet"),
+    ("полужирн", "xlsx_bold"),
+    ("шрифт", "doc_font"),
+    ("шрифт", "doc_size"),
+    ("раздел", "doc_text"),
+    ("введен", "doc_text"),
+    ("заключен", "doc_text"),
+    ("литератур", "doc_text"),
+    ("источник", "doc_text"),
+)
 
 
 # ----------------------------------------------------------------------
@@ -340,6 +380,184 @@ def _methodic_facts(
     return checks
 
 
+def _docx_checks(file: str, parsed: dict[str, Any]) -> list[dict[str, Any]]:
+    op = parsed["op"]
+    checks: list[dict[str, Any]] = []
+
+    if op == "heading":
+        checks.append(_fact("doc_heading", file, level=parsed["level"], text=parsed["text"]))
+    elif op in {"title_line", "paragraph", "bold", "italic", "bold_italic", "caption", "source"}:
+        checks.append(_fact("doc_text", file, text=parsed["text"]))
+    elif op == "table":
+        rows = parsed["rows"]
+        columns = max(len(row) for row in rows)
+        checks.append(_fact("doc_table", file, rows=len(rows), cols=columns))
+
+        for row in rows:
+            for cell in row:
+                if cell.strip():
+                    checks.append(_fact("doc_text", file, text=cell))
+    elif op == "image":
+        checks.append(_fact("doc_image", file))
+    elif op == "list":
+        for item in parsed["items"]:
+            checks.append(_fact("doc_list", file, level=parsed["level"], text=item))
+    elif op == "bullets":
+        for item in parsed["items"]:
+            checks.append(_fact("doc_bullet", file, text=item))
+    elif op == "numbered":
+        for item in parsed["items"]:
+            checks.append(_fact("doc_list", file, level=1, text=item))
+    elif op == "orientation":
+        checks.append(_fact("doc_orientation", file, value=parsed["value"]))
+    elif op == "page_break":
+        checks.append(_fact("doc_page_break", file))
+    elif op == "toc":
+        checks.append(_fact("doc_field", file, field="TOC"))
+    elif op == "page_numbers":
+        checks.append(_fact("doc_field", file, field="PAGE"))
+    elif op == "header":
+        checks.append(_fact("doc_header", file, text=parsed["text"]))
+    elif op == "footer":
+        checks.append(_fact("doc_footer", file, text=parsed["text"]))
+    elif op == "first_page_diff":
+        checks.append(_fact("doc_first_page", file))
+    elif op == "font":
+        checks.append(_fact("doc_font", file, font=parsed["name"]))
+    elif op == "size":
+        checks.append(_fact("doc_size", file, pt=parsed["pt"]))
+    elif op == "margin":
+        checks.append(_fact("doc_margin", file, side=parsed["side"], cm=parsed["cm"]))
+    elif op == "margins_all":
+        for side in ("top", "bottom", "left", "right"):
+            checks.append(_fact("doc_margin", file, side=side, cm=parsed["cm"]))
+
+    return checks
+
+
+def _xlsx_checks(
+    file: str,
+    parsed: dict[str, Any],
+    sheet_state: dict[str, str | None],
+) -> list[dict[str, Any]]:
+    op = parsed["op"]
+    checks: list[dict[str, Any]] = []
+
+    if op == "sheet":
+        sheet_state[file] = parsed["name"]
+        checks.append(_fact("xlsx_sheet", file, sheet_name=parsed["name"]))
+        return checks
+
+    sheet = sheet_state.get(file)
+
+    if op == "cell":
+        checks.append(_fact("xlsx_cell", file, sheet=sheet, address=parsed["address"], text=parsed["text"]))
+    elif op == "number":
+        checks.append(_fact("xlsx_number", file, sheet=sheet, address=parsed["address"], value=parsed["value"]))
+    elif op == "formula":
+        checks.append(_fact("xlsx_formula", file, sheet=sheet, address=parsed["address"], formula=parsed["formula"]))
+    elif op == "format":
+        checks.append(_fact("xlsx_format", file, sheet=sheet, range=parsed["range"], code=parsed["code"]))
+    elif op == "width":
+        checks.append(
+            _fact(
+                "xlsx_width",
+                file,
+                sheet=sheet,
+                first=parsed["first"],
+                last=parsed["last"],
+                value=parsed["value"],
+            )
+        )
+    elif op == "merge":
+        checks.append(_fact("xlsx_merged", file, sheet=sheet, range=parsed["range"]))
+    elif op == "border":
+        checks.append(_fact("xlsx_border", file, sheet=sheet, range=parsed["range"]))
+    elif op == "bold":
+        checks.append(_fact("xlsx_bold", file, sheet=sheet, range=parsed["range"]))
+    elif op == "italic":
+        checks.append(_fact("xlsx_italic", file, sheet=sheet, range=parsed["range"]))
+    elif op == "wrap":
+        checks.append(_fact("xlsx_wrap", file, sheet=sheet, range=parsed["range"]))
+    elif op == "font_size":
+        checks.append(_fact("xlsx_font_size", file, sheet=sheet, range=parsed["range"], pt=parsed["pt"]))
+    elif op == "font_name":
+        checks.append(_fact("xlsx_font_name", file, sheet=sheet, range=parsed["range"], font=parsed["name"]))
+    elif op == "font_color":
+        checks.append(
+            _fact("xlsx_font_color", file, sheet=sheet, range=parsed["range"], colour="FF" + parsed["colour"])
+        )
+    elif op == "fill":
+        checks.append(_fact("xlsx_fill", file, sheet=sheet, range=parsed["range"], colour="FF" + parsed["colour"]))
+    elif op == "align":
+        checks.append(
+            _fact(
+                "xlsx_align",
+                file,
+                sheet=sheet,
+                range=parsed["range"],
+                halign=parsed.get("align"),
+                valign=parsed.get("valign"),
+            )
+        )
+    elif op == "chart":
+        chart = "bar" if parsed["chart"] == "bar_h" else parsed["chart"]
+        checks.append(_fact("xlsx_chart", file, chart=chart, title=parsed.get("title")))
+    elif op == "header":
+        checks.append(_fact("xlsx_header", file, sheet=sheet, text=parsed["text"]))
+    elif op == "footer":
+        checks.append(_fact("xlsx_footer", file, sheet=sheet, text=parsed["text"]))
+
+    return checks
+
+
+def _office_facts(
+    plan: dict[str, Any],
+    files: list[str],
+    deliverable: str,
+) -> list[dict[str, Any]]:
+    """Checks for Word and Excel deliverables from the plan step values."""
+
+    targets = [name for name in files if office_build.is_office(name)]
+
+    if not targets:
+        return []
+
+    checks: list[dict[str, Any]] = []
+    file_names = {name.lower() for name in files}
+    sheet_state: dict[str, str | None] = {name: None for name in targets}
+    steps = [step for step in plan.get("steps") or [] if isinstance(step, dict)]
+
+    for step in steps:
+        target = office_build.step_target(step, files, deliverable)
+
+        if target is None or step.get("needs_person"):
+            # A step left to a person is not built, so the machine does not
+            # demand its values either; it is reported as NEEDS PERSON.
+            continue
+
+        for raw in step.get("values") or []:
+            value = str(raw)
+
+            if " ".join(value.split()).lower() in file_names:
+                continue
+
+            parsed = office_build.parse_value(value, target)
+
+            if parsed is None:
+                if office_build.is_docx(target) and value.strip():
+                    checks.append(_fact("doc_text", target, text=" ".join(value.split())))
+
+                continue
+
+            if office_build.is_docx(target):
+                checks += _docx_checks(target, parsed)
+            else:
+                checks += _xlsx_checks(target, parsed, sheet_state)
+
+    return checks
+
+
 def _dedupe(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     unique: list[dict[str, Any]] = []
@@ -464,8 +682,9 @@ def build_facts(
         checks += _extract_unit(text, owner, files, html_ok)
 
         if isinstance(step, dict):
-            for value in step.get("values") or []:
-                _value_checks(checks, value, owner, files)
+            if html_ok:
+                for value in step.get("values") or []:
+                    _value_checks(checks, value, owner, files)
 
             if step.get("needs_person"):
                 needs_person.append(
@@ -473,6 +692,7 @@ def build_facts(
                 )
 
     checks += _methodic_facts(methodic_text, files, html_ok)
+    checks += _office_facts(plan, files, deliverable)
 
     plan_text = "\n".join(criteria + tasks + [str(step) for step in steps])
 
@@ -483,17 +703,25 @@ def build_facts(
     checks = _dedupe(checks)
 
     coverage: list[dict[str, Any]] = []
+    office = bool([name for name in files if office_build.is_office(name)])
+    kinds_present = {check["kind"] for check in checks}
 
     for text in criteria:
         lower = text.lower()
         own, mentioned = _criterion_unit(text, files, html_ok)
-        covered = bool(own) or (
-            bool(mentioned) and re.search(r"созда|файл", lower) is not None
-        )
+        is_file_criterion = bool(mentioned) and re.search(r"созда|файл", lower) is not None
+        covered = bool(own) or is_file_criterion
 
         # A criterion about what a picture shows needs a person's eyes.
         if re.search(r"по\s+рисун|рисун\w*\s+на|картинк", lower):
             covered = False
+
+        if office and not html_ok:
+            wanted = [kind for word, kind in OFFICE_CRITERION_KINDS if word in lower]
+            covered = (
+                re.search(r"созда|файл|книг[аи] должен|документ должен", lower) is not None
+                or (bool(wanted) and any(kind in kinds_present for kind in wanted))
+            )
 
         coverage.append({"text": text, "checked": bool(covered)})
 
@@ -533,6 +761,80 @@ def _check_name(check: dict[str, Any]) -> str:
     if kind == "link":
         return f"{prefix}link to {check['href']} present"
 
+    if kind == "doc_text":
+        return f"{prefix}text «{check['text']}» present"
+    if kind == "doc_heading":
+        return f"{prefix}heading {check['level']} «{check['text']}» present"
+    if kind == "doc_font":
+        return f"{prefix}font {check['font']} used"
+    if kind == "doc_size":
+        return f"{prefix}font size {check['pt']} pt used"
+    if kind == "doc_orientation":
+        return f"{prefix}page orientation {check['value']}"
+    if kind == "doc_page_break":
+        return f"{prefix}page break present"
+    if kind == "doc_field":
+        return f"{prefix}field {check['field']} present"
+    if kind == "doc_header":
+        return f"{prefix}header has «{check['text']}»"
+    if kind == "doc_footer":
+        return f"{prefix}footer has «{check['text']}»"
+    if kind == "doc_first_page":
+        return f"{prefix}title page has no header/footer"
+    if kind == "doc_list":
+        return f"{prefix}list level {check['level']} has «{check['text']}»"
+    if kind == "doc_bullet":
+        return f"{prefix}bullet item «{check['text']}» present"
+    if kind == "doc_table":
+        return f"{prefix}table {check['rows']}x{check['cols']} present"
+    if kind == "doc_image":
+        return f"{prefix}picture present"
+    if kind == "doc_margin":
+        return f"{prefix}{check['side']} margin {check['cm']} cm"
+
+    if kind == "xlsx_sheet":
+        return f"{prefix}sheet «{check['sheet_name']}» present"
+
+    where = f"{check['sheet']}!" if check.get("sheet") else ""
+
+    if kind == "xlsx_cell":
+        return f"{prefix}cell {where}{check['address']} = «{check['text']}»"
+    if kind == "xlsx_number":
+        return f"{prefix}cell {where}{check['address']} = {check['value']}"
+    if kind == "xlsx_formula":
+        return f"{prefix}cell {where}{check['address']} formula {check['formula']}"
+    if kind == "xlsx_format":
+        return f"{prefix}{where}{check['range']} number format {check['code']}"
+    if kind == "xlsx_width":
+        return f"{prefix}{where}column width {check['first']}:{check['last']} = {check['value']}"
+    if kind == "xlsx_merged":
+        return f"{prefix}{where}{check['range']} merged"
+    if kind == "xlsx_border":
+        return f"{prefix}{where}{check['range']} has borders"
+    if kind == "xlsx_bold":
+        return f"{prefix}{where}{check['range']} bold"
+    if kind == "xlsx_italic":
+        return f"{prefix}{where}{check['range']} italic"
+    if kind == "xlsx_wrap":
+        return f"{prefix}{where}{check['range']} wrap text"
+    if kind == "xlsx_font_size":
+        return f"{prefix}{where}{check['range']} font size {check['pt']} pt"
+    if kind == "xlsx_font_name":
+        return f"{prefix}{where}{check['range']} font {check['font']}"
+    if kind == "xlsx_font_color":
+        return f"{prefix}{where}{check['range']} font colour {check['colour']}"
+    if kind == "xlsx_fill":
+        return f"{prefix}{where}{check['range']} fill {check['colour']}"
+    if kind == "xlsx_align":
+        return f"{prefix}{where}{check['range']} alignment"
+    if kind == "xlsx_chart":
+        title = f" «{check['title']}»" if check.get("title") else ""
+        return f"{prefix}chart {check['chart']}{title} present"
+    if kind == "xlsx_header":
+        return f"{prefix}{where}header has «{check['text']}»"
+    if kind == "xlsx_footer":
+        return f"{prefix}{where}footer has «{check['text']}»"
+
     raise ValueError(f"unknown check kind: {kind}")
 
 
@@ -565,6 +867,7 @@ VOID_TAGS = {
     "link", "meta", "param", "source", "track", "wbr",
 }
 HTML_SUFFIXES = {".htm", ".html", ".xhtml"}
+OFFICE_SUFFIXES = {".docx", ".xlsx", ".xlsm"}
 
 
 class Page(HTMLParser):
@@ -627,6 +930,30 @@ def load(path):
 
     if not raw_bytes.strip():
         return {"error": "file is empty"}
+
+    suffix = path.suffix.lower()
+
+    if suffix in OFFICE_SUFFIXES:
+        record = {
+            "raw": "",
+            "lower": "",
+            "text": "",
+            "page": None,
+            "parse_error": "",
+            "content": "",
+            "office": None,
+            "error": "",
+        }
+
+        try:
+            if suffix == ".docx":
+                record["office"] = extract_docx(path)
+            else:
+                record["office"] = extract_xlsx(path)
+        except Exception as exc:
+            record["office_error"] = str(exc)
+
+        return record
 
     text = None
 
@@ -730,8 +1057,659 @@ def pages(records, file):
     ]
 
 
+def _norm(text):
+    return " ".join(str(text if text is not None else "").split()).lower()
+
+
+def extract_docx(path):
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    doc = Document(str(path))
+    parts = []
+    paragraphs = []
+    headings = []
+    list_items = []
+    fonts = set()
+    sizes = set()
+
+    def add_runs(par):
+        for run in par.runs:
+            if run.font.name:
+                fonts.add(str(run.font.name).lower())
+            if run.font.size is not None:
+                sizes.add(round(float(run.font.size.pt), 1))
+
+    for par in doc.paragraphs:
+        text = par.text
+        parts.append(text)
+        add_runs(par)
+        style = ""
+        try:
+            style = par.style.name if par.style is not None else ""
+        except Exception:
+            style = ""
+        low_style = str(style).lower()
+        level = 0
+        if low_style.startswith("heading"):
+            digits = "".join(ch for ch in low_style if ch.isdigit())
+            level = int(digits) if digits else 1
+            headings.append({"level": level, "text": _norm(text)})
+            list_items.append({"text": _norm(text), "level": level, "style": low_style})
+        elif low_style.startswith("list number"):
+            digits = "".join(ch for ch in low_style if ch.isdigit())
+            list_items.append({"text": _norm(text), "level": int(digits) if digits else 1, "style": low_style})
+        elif low_style.startswith("list bullet"):
+            list_items.append({"text": _norm(text), "level": 0, "style": low_style})
+        paragraphs.append({
+            "text": _norm(text),
+            "style": low_style,
+            "page_break": 'w:type="page"' in par._p.xml,
+            "level": level,
+        })
+
+    tables = []
+
+    for table in doc.tables:
+        rows = []
+
+        for row in table.rows:
+            cells = []
+
+            for cell in row.cells:
+                cells.append(cell.text)
+                parts.append(cell.text)
+
+                for par in cell.paragraphs:
+                    add_runs(par)
+
+            rows.append(cells)
+
+        tables.append(rows)
+
+    sections = []
+    header_text = []
+    footer_text = []
+    different_first = False
+    xml_parts = [doc.element.body.xml]
+
+    for section in doc.sections:
+        h = " ".join(p.text for p in section.header.paragraphs)
+        f = " ".join(p.text for p in section.footer.paragraphs)
+        header_text.append(h)
+        footer_text.append(f)
+        parts.append(h)
+        parts.append(f)
+
+        for par in section.header.paragraphs:
+            add_runs(par)
+
+        for par in section.footer.paragraphs:
+            add_runs(par)
+
+        xml_parts.append(section.header._element.xml)
+        xml_parts.append(section.footer._element.xml)
+        width = float(section.page_width or 0)
+        height = float(section.page_height or 0)
+        margins = {}
+
+        for side in ("top_margin", "bottom_margin", "left_margin", "right_margin"):
+            value = getattr(section, side)
+            margins[side] = round(float(value.cm), 2) if value is not None else None
+
+        flag = bool(section.different_first_page_header_footer)
+        different_first = different_first or flag
+        sections.append({"landscape": width > height, "different_first": flag, "margins": margins})
+
+    for name in ("Normal", "Heading 1", "Heading 2", "Heading 3"):
+        try:
+            style = doc.styles[name]
+        except Exception:
+            continue
+
+        if style.font.name:
+            fonts.add(str(style.font.name).lower())
+
+        if style.font.size is not None:
+            sizes.add(round(float(style.font.size.pt), 1))
+
+    fields = []
+
+    for part in (doc.element.body,) + tuple(
+        element
+        for section in doc.sections
+        for element in (section.header._element, section.footer._element)
+    ):
+        for node in part.iter(qn("w:instrText")):
+            fields.append(node.text or "")
+
+    images = sum(xml.count("r:embed=") for xml in xml_parts)
+    page_break = any(item["page_break"] for item in paragraphs) or any(
+        'w:type="page"' in xml for xml in xml_parts
+    )
+
+    return {
+        "paragraphs": paragraphs,
+        "headings": headings,
+        "list_items": list_items,
+        "tables": tables,
+        "sections": sections,
+        "fonts": sorted(fonts),
+        "sizes": sorted(sizes),
+        "fields": fields,
+        "images": images,
+        "text": _norm(" ".join(parts)),
+        "header": _norm(" ".join(header_text)),
+        "footer": _norm(" ".join(footer_text)),
+        "page_break": page_break,
+        "different_first": different_first,
+    }
+
+
+def extract_xlsx(path):
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(str(path), data_only=False)
+    sheets = {}
+
+    for ws in workbook.worksheets:
+        cells = {}
+        max_row = min(ws.max_row or 0, 500)
+        max_col = min(ws.max_column or 0, 100)
+
+        for row in ws.iter_rows(min_row=1, max_row=max_row, max_col=max_col):
+            for cell in row:
+                value = cell.value
+                fill = ""
+                font_colour = ""
+
+                try:
+                    if cell.fill is not None and cell.fill.fill_type == "solid" and cell.fill.start_color is not None and cell.fill.start_color.rgb:
+                        fill = str(cell.fill.start_color.rgb)
+                except Exception:
+                    fill = ""
+
+                try:
+                    if cell.font is not None and cell.font.color is not None and cell.font.color.rgb:
+                        font_colour = str(cell.font.color.rgb)
+                except Exception:
+                    font_colour = ""
+
+                font = cell.font
+                align = cell.alignment
+                bold = bool(font.bold) if font is not None else False
+                italic = bool(font.italic) if font is not None else False
+                wrap = bool(align.wrap_text) if align is not None else False
+                halign = (align.horizontal or "") if align is not None else ""
+                valign = (align.vertical or "") if align is not None else ""
+                name = (font.name or "") if font is not None else ""
+                size = float(font.size) if font is not None and font.size else 0.0
+                has_border = any(
+                    getattr(edge, "style", None)
+                    for edge in (cell.border.left, cell.border.right, cell.border.top, cell.border.bottom)
+                )
+
+                if value is None and not (bold or italic or wrap or has_border or fill or halign or valign or font_colour or name):
+                    continue
+
+                formula = value if isinstance(value, str) and value.startswith("=") else ""
+                cells[cell.coordinate] = {
+                    "value": value,
+                    "formula": formula,
+                    "number_format": str(cell.number_format),
+                    "bold": bold,
+                    "italic": italic,
+                    "wrap": wrap,
+                    "halign": halign,
+                    "valign": valign,
+                    "font": name,
+                    "size": round(size, 1),
+                    "fill": fill,
+                    "font_colour": font_colour,
+                    "border": bool(has_border),
+                }
+
+        widths = {}
+
+        for key, dim in ws.column_dimensions.items():
+            if dim.width:
+                widths[str(key).upper()] = float(dim.width)
+
+        sheets[ws.title] = {
+            "cells": cells,
+            "merged": sorted(str(item).upper() for item in ws.merged_cells.ranges),
+            "widths": widths,
+            "header": _norm(ws.oddHeader.center.text or ""),
+            "footer": _norm(ws.oddFooter.center.text or ""),
+        }
+
+    charts = []
+
+    for sheet in getattr(workbook, "chartsheets", []):
+        for chart in getattr(sheet, "_charts", []):
+            title = ""
+
+            try:
+                if chart.title is not None:
+                    title = "".join(
+                        run.t for paragraph in chart.title.tx.rich.p for run in (paragraph.r or [])
+                    )
+            except Exception:
+                title = ""
+
+            charts.append({"type": type(chart).__name__, "title": _norm(title), "sheet": sheet.title})
+
+    return {"sheets": sheets, "charts": charts}
+
+
+def _area(area):
+    match = re.fullmatch(r"([A-Z]{1,3})([0-9]{1,7})(?::([A-Z]{1,3})([0-9]{1,7}))?", str(area).upper())
+
+    if not match:
+        return []
+
+    from openpyxl.utils import column_index_from_string, get_column_letter
+
+    c1 = column_index_from_string(match.group(1))
+    r1 = int(match.group(2))
+    c2 = column_index_from_string(match.group(3)) if match.group(3) else c1
+    r2 = int(match.group(4)) if match.group(4) else r1
+    return [get_column_letter(c) + str(r) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)]
+
+
+def office_records(records, file):
+    if file:
+        record = records.get(file)
+        return [record] if record and record.get("office") else []
+
+    return [record for record in records.values() if record.get("office")]
+
+
+def _sheet_views(books, sheet):
+    views = []
+
+    for book in books:
+        if sheet in book["sheets"]:
+            views.append(book["sheets"][sheet])
+        elif not sheet:
+            views.extend(book["sheets"].values())
+
+    return views
+
+
+def evaluate_office(check, records):
+    kind = check["kind"]
+    file = check.get("file")
+    found = office_records(records, file)
+
+    if not found:
+        record = records.get(file) if file else None
+
+        if record is not None and record.get("office_error"):
+            return False, "cannot open the file: " + str(record["office_error"])[:160]
+
+        return False, "file is missing or is not a readable Office file"
+
+    if kind.startswith("doc_"):
+        docs = [record["office"] for record in found if "paragraphs" in record["office"]]
+
+        if not docs:
+            return False, "not a Word document"
+
+        if kind == "doc_text":
+            want = _norm(check["text"])
+
+            for doc in docs:
+                if want in doc["text"]:
+                    return True, ""
+
+            return False, "text not found"
+
+        if kind == "doc_heading":
+            want = _norm(check["text"])
+            level = int(check["level"])
+
+            for doc in docs:
+                if any(item["level"] == level and item["text"] == want for item in doc["headings"]):
+                    return True, ""
+
+            return False, "no heading level " + str(level)
+
+        if kind == "doc_font":
+            want = _norm(check["font"])
+
+            for doc in docs:
+                if want in doc["fonts"]:
+                    return True, ""
+
+            return False, "font not used"
+
+        if kind == "doc_size":
+            want = float(check["pt"])
+
+            for doc in docs:
+                if any(abs(size - want) < 0.6 for size in doc["sizes"]):
+                    return True, ""
+
+            return False, "font size not used"
+
+        if kind == "doc_orientation":
+            want = check["value"] == "landscape"
+
+            for doc in docs:
+                if any(bool(section["landscape"]) == want for section in doc["sections"]):
+                    return True, ""
+
+            return False, "no section with orientation " + str(check["value"])
+
+        if kind == "doc_page_break":
+            if any(doc["page_break"] for doc in docs):
+                return True, ""
+
+            return False, "no page break"
+
+        if kind == "doc_field":
+            want = str(check["field"]).upper()
+
+            for doc in docs:
+                if any(want in str(item).upper() for item in doc["fields"]):
+                    return True, ""
+
+            return False, "no " + want + " field"
+
+        if kind == "doc_header":
+            want = _norm(check["text"])
+
+            if any(want in doc["header"] for doc in docs):
+                return True, ""
+
+            return False, "header text not found"
+
+        if kind == "doc_footer":
+            want = _norm(check["text"])
+
+            if any(want in doc["footer"] for doc in docs):
+                return True, ""
+
+            return False, "footer text not found"
+
+        if kind == "doc_first_page":
+            if any(doc["different_first"] for doc in docs):
+                return True, ""
+
+            return False, "first page is not different"
+
+        if kind == "doc_list":
+            want = _norm(check["text"])
+            level = int(check["level"])
+
+            for doc in docs:
+                if any(item["level"] == level and item["text"] == want for item in doc["list_items"]):
+                    return True, ""
+
+            return False, "no list item at level " + str(level)
+
+        if kind == "doc_bullet":
+            want = _norm(check["text"])
+
+            for doc in docs:
+                if any(item["text"] == want and "bullet" in item["style"] for item in doc["list_items"]):
+                    return True, ""
+
+            return False, "no bullet item"
+
+        if kind == "doc_table":
+            rows = int(check["rows"])
+            cols = int(check["cols"])
+
+            for doc in docs:
+                for table in doc["tables"]:
+                    if len(table) == rows and max((len(row) for row in table), default=0) == cols:
+                        return True, ""
+
+            return False, "no table " + str(rows) + "x" + str(cols)
+
+        if kind == "doc_image":
+            if any(doc["images"] > 0 for doc in docs):
+                return True, ""
+
+            return False, "no picture"
+
+        if kind == "doc_margin":
+            want = float(check["cm"])
+            side = check["side"]
+
+            for doc in docs:
+                for section in doc["sections"]:
+                    value = section["margins"].get(side + "_margin")
+
+                    if value is not None and abs(value - want) <= 0.15:
+                        return True, ""
+
+            return False, "margin is not " + str(check["cm"]) + " cm"
+
+        return False, "unknown check kind: " + kind
+
+    if kind.startswith("xlsx_"):
+        books = [record["office"] for record in found if "sheets" in record["office"]]
+
+        if not books:
+            return False, "not an Excel workbook"
+
+        sheet = check.get("sheet")
+
+        if kind == "xlsx_sheet":
+            if any(str(check["sheet_name"]) in book["sheets"] for book in books):
+                return True, ""
+
+            return False, "no such sheet"
+
+        if kind == "xlsx_chart":
+            families = {
+                "bar": "BarChart",
+                "pie": "PieChart",
+                "doughnut": "DoughnutChart",
+                "line": "LineChart",
+                "area": "AreaChart",
+            }
+            class_name = families.get(check["chart"], check["chart"])
+            title = _norm(check.get("title") or "")
+
+            for book in books:
+                for chart in book["charts"]:
+                    if chart["type"] == class_name and (not title or title in chart["title"]):
+                        return True, ""
+
+            return False, "no chart of this type" + (" and title" if title else "")
+
+        views = _sheet_views(books, sheet)
+
+        if not views:
+            return False, "sheet not found"
+
+        if kind in ("xlsx_header", "xlsx_footer"):
+            key = "header" if kind == "xlsx_header" else "footer"
+            want = _norm(check["text"])
+
+            if kind == "xlsx_footer" and want in {"дата", "текущая дата", "date"}:
+                want = "&d"
+
+            if any(want in view[key] for view in views):
+                return True, ""
+
+            return False, key + " text not found"
+
+        if kind == "xlsx_merged":
+            area = str(check["range"]).upper()
+
+            if any(area in view["merged"] for view in views):
+                return True, ""
+
+            return False, "range is not merged"
+
+        if kind == "xlsx_width":
+            letters = _area(str(check["first"]) + "1:" + str(check["last"]) + "1")
+            want = float(check["value"])
+
+            for view in views:
+                ok = True
+
+                for coordinate in letters:
+                    letter = "".join(ch for ch in coordinate if ch.isalpha())
+                    value = view["widths"].get(letter)
+
+                    if value is None or abs(value - want) > 0.6:
+                        ok = False
+                        break
+
+                if ok and letters:
+                    return True, ""
+
+            return False, "column width differs"
+
+        coords = _area(check.get("range") or check.get("address") or "")
+
+        if not coords:
+            return False, "bad cell address"
+
+        if kind == "xlsx_cell":
+            want = _norm(check["text"])
+
+            for view in views:
+                for coordinate in coords:
+                    cell = view["cells"].get(coordinate)
+
+                    if cell is not None and _norm(cell["value"]) == want:
+                        return True, ""
+
+            return False, "cell value differs"
+
+        if kind == "xlsx_number":
+            want = float(check["value"])
+
+            for view in views:
+                for coordinate in coords:
+                    cell = view["cells"].get(coordinate)
+
+                    try:
+                        if cell is not None and abs(float(cell["value"]) - want) <= 1e-6:
+                            return True, ""
+                    except (TypeError, ValueError):
+                        continue
+
+            return False, "cell number differs"
+
+        if kind == "xlsx_formula":
+            want = str(check["formula"]).replace(" ", "").upper()
+
+            for view in views:
+                for coordinate in coords:
+                    cell = view["cells"].get(coordinate)
+
+                    if cell is not None and cell["formula"] and str(cell["formula"]).replace(" ", "").upper() == want:
+                        return True, ""
+
+            return False, "formula differs"
+
+        def all_cells(predicate):
+            for view in views:
+                if all(predicate(view["cells"].get(coordinate) or {}) for coordinate in coords):
+                    return True
+
+            return False
+
+        if kind == "xlsx_format":
+            code = str(check["code"])
+
+            if all_cells(lambda cell: str(cell.get("number_format", "")) == code):
+                return True, ""
+
+            return False, "number format is not " + code
+
+        if kind == "xlsx_border":
+            if all_cells(lambda cell: bool(cell.get("border"))):
+                return True, ""
+
+            return False, "no border on every cell of the range"
+
+        if kind == "xlsx_bold":
+            if all_cells(lambda cell: bool(cell.get("bold"))):
+                return True, ""
+
+            return False, "not bold"
+
+        if kind == "xlsx_italic":
+            if all_cells(lambda cell: bool(cell.get("italic"))):
+                return True, ""
+
+            return False, "not italic"
+
+        if kind == "xlsx_wrap":
+            if all_cells(lambda cell: bool(cell.get("wrap"))):
+                return True, ""
+
+            return False, "no wrap"
+
+        if kind == "xlsx_font_size":
+            want = float(check["pt"])
+
+            if all_cells(lambda cell: abs(float(cell.get("size") or 0) - want) < 0.6):
+                return True, ""
+
+            return False, "font size differs"
+
+        if kind == "xlsx_font_name":
+            want = _norm(check["font"])
+
+            if all_cells(lambda cell: _norm(cell.get("font")) == want):
+                return True, ""
+
+            return False, "font name differs"
+
+        if kind == "xlsx_font_color":
+            want = str(check["colour"])[-6:].upper()
+
+            if all_cells(lambda cell: str(cell.get("font_colour", ""))[-6:].upper() == want):
+                return True, ""
+
+            return False, "font colour differs"
+
+        if kind == "xlsx_fill":
+            want = str(check["colour"])[-6:].upper()
+
+            if all_cells(lambda cell: str(cell.get("fill", ""))[-6:].upper() == want):
+                return True, ""
+
+            return False, "fill colour differs"
+
+        if kind == "xlsx_align":
+            halign = check.get("halign")
+            valign = check.get("valign")
+
+            def aligned(cell):
+                if halign and cell.get("halign") != halign:
+                    return False
+
+                if valign and cell.get("valign") != valign:
+                    return False
+
+                return True
+
+            if all_cells(aligned):
+                return True, ""
+
+            return False, "alignment differs"
+
+        return False, "unknown check kind: " + kind
+
+    return False, "unknown check kind: " + kind
+
+
 def evaluate(check, records):
     kind = check["kind"]
+
+    if kind.startswith("doc_") or kind.startswith("xlsx_"):
+        return evaluate_office(check, records)
     file = check.get("file")
     found = pages(records, file)
 

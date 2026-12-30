@@ -42,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
-from agent import auto_check, cost, router
+from agent import auto_check, cost, office_build, router
 from agent.deskdive import (
     REFRESH_REFUSALS,
     DeskDiveBridge,
@@ -943,6 +943,8 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             "question": payload.get("question"),
             "review_waits": payload.get("review_waits") or [],
             "check": payload.get("check"),
+            "build": payload.get("build"),
+            "needs_fill": (payload.get("build") or {}).get("needs_fill") or [],
         }
     )
 
@@ -1063,13 +1065,36 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             f"not_checked={final.get('not_checked')}"
         )
 
+    build_info = payload.get("build")
+
+    if isinstance(build_info, dict):
+        lines.append(
+            f"Build: route={build_info.get('route')} "
+            f"files={', '.join(build_info.get('files') or [])}"
+        )
+
+        for entry in build_info.get("steps") or []:
+            note = "; ".join((entry.get("notes") or [])[:3])
+            lines.append(
+                f"Build step {entry.get('step')} ({entry.get('file')}): "
+                f"{entry.get('status')} applied={entry.get('applied', 0)} "
+                f"route={entry.get('route')}"
+                + (f" notes={note[:240]}" if note else "")
+                + (f" reason={entry.get('reason')}" if entry.get("reason") else "")
+                + (f" error={str(entry.get('error'))[:240]}" if entry.get("error") else "")
+            )
+
+        for item in build_info.get("needs_fill") or []:
+            lines.append(f"NEEDS FILL: {item}")
+
     for item in payload.get("history") or []:
         action = item.get("action") or {}
         kind = action.get("action") if isinstance(action, dict) else "?"
         state = "OK" if item.get("ok") else "FAIL"
+        route = f" route={item['route']}" if item.get("route") else ""
 
         lines.append(
-            f"Step {item.get('step')} {kind}: {state}"
+            f"Step {item.get('step')} {kind}{route}: {state}"
             + (f" ({item.get('error')})" if item.get("error") else "")
         )
 
@@ -1198,6 +1223,189 @@ def _user_message(
     return "\n".join(lines)
 
 
+def _run_build_phase(
+    job_path: Path,
+    payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build .docx/.xlsx plan steps with Python before any screen work.
+
+    Returns the plan when at least one plan step names an office output,
+    otherwise None (the job then runs as before).
+    """
+
+    plan_path = job_path / "plan.json"
+
+    if not plan_path.is_file():
+        return None
+
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(plan, dict):
+        return None
+
+    files = [str(name) for name in plan.get("output_files") or []]
+    deliverable = str(plan.get("deliverable") or "")
+    office_steps = [
+        step
+        for step in plan.get("steps") or []
+        if isinstance(step, dict)
+        and office_build.step_target(step, files, deliverable) is not None
+    ]
+
+    if not office_steps:
+        return None
+
+    try:
+        result = office_build.build_job(job_path, plan)
+    except Exception as exc:
+        payload["build"] = {
+            "route": "python_builder",
+            "files": [],
+            "steps": [],
+            "built_steps": [],
+            "needs_fill": [],
+            "error": str(exc),
+        }
+        payload["history"].append(
+            {
+                "step": 0,
+                "action": {"action": "build", "route": "python_builder"},
+                "ok": False,
+                "status": "failed",
+                "route": "python_builder",
+                "error": str(exc),
+            }
+        )
+        return plan
+
+    payload["build"] = result
+
+    for entry in result.get("steps") or []:
+        payload["history"].append(
+            {
+                "step": entry.get("step"),
+                "action": {
+                    "action": "build",
+                    "file": entry.get("file"),
+                    "route": "python_builder",
+                },
+                "ok": entry.get("status") == "built",
+                "status": entry.get("status"),
+                "route": "python_builder",
+                "applied": entry.get("applied"),
+                **(
+                    {"reason": entry.get("reason")}
+                    if entry.get("reason")
+                    else {}
+                ),
+                **(
+                    {"error": entry.get("error")}
+                    if entry.get("error")
+                    else {}
+                ),
+            }
+        )
+
+    return plan
+
+
+def _finish_office_job(
+    job_path: Path,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Run the generated check after the Python build; no screen work left."""
+
+    verdict = _run_check_round(job_path, 1, 0)
+    check_rounds = [verdict] if verdict is not None else []
+    payload["check"] = (
+        {
+            "script": auto_check.CHECK_SCRIPT_NAME,
+            "max_rounds": auto_check.CHECK_MAX_ROUNDS,
+            "rounds": check_rounds,
+        }
+        if verdict is not None
+        else None
+    )
+    last = verdict or {}
+    build = payload.get("build") or {}
+    failed_steps = [
+        entry
+        for entry in build.get("steps") or []
+        if entry.get("status") == "failed"
+    ]
+
+    if build.get("error") or failed_steps:
+        detail = build.get("error") or "; ".join(
+            f"step {entry.get('step')}: {entry.get('error')}"
+            for entry in failed_steps
+        )
+        payload["status"] = "build_failed"
+        payload["error"] = "The Python builder failed: " + str(detail)[:300]
+        ok = False
+    elif verdict is None:
+        payload["status"] = "error"
+        payload["error"] = "plan.json exists but the check did not run"
+        ok = False
+    elif verdict.get("status") == "pass":
+        payload["status"] = "done"
+        payload["ok"] = True
+        payload["summary"] = "Files built by the Python builder; the check passed."
+        ok = True
+    elif verdict.get("status") == "fail":
+        payload["status"] = "check_failed"
+        payload["error"] = (
+            "The automatic check fails after the Python build: "
+            + str((verdict.get("failures") or ["no details"])[0])[:300]
+        )
+        ok = False
+    else:
+        payload["status"] = "check_error"
+        payload["error"] = (
+            "The generated check did not run correctly: "
+            + str(verdict.get("error") or "unknown error")
+        )
+        ok = False
+
+    payload["history"].append(
+        {
+            "step": 0,
+            "action": {"action": "check", "route": "python_builder"},
+            "ok": ok,
+            "status": payload["status"],
+            "route": "python_builder",
+            "check": last.get("status"),
+            "passed": last.get("passed"),
+            "total": last.get("total"),
+            "failed": last.get("failed"),
+            "not_checked": last.get("not_checked"),
+        }
+    )
+
+    if payload.get("check"):
+        payload["check"]["final"] = {
+            "status": payload["status"],
+            "rounds_used": len(check_rounds),
+            "passed": last.get("passed"),
+            "failed": last.get("failed"),
+            "not_checked": last.get("not_checked"),
+        }
+
+    payload["steps"] = 0
+
+    try:
+        _write_task_report(job_path, payload)
+    except OSError as exc:
+        payload["error"] = (
+            (payload["error"] + "; " if payload.get("error") else "")
+            + f"could not write report.json or run.log: {exc}"
+        )
+
+    return payload
+
+
 def run_desk_task(
     job: Path | str,
     goal: str,
@@ -1246,6 +1454,24 @@ def run_desk_task(
         payload["error"] = "No goal was given for the desktop task."
         _write_task_report(job_path, payload)
         return payload
+
+    # A .docx/.xlsx step is built by Python, not clicked on screen.
+    build_plan = _run_build_phase(job_path, payload)
+
+    if build_plan is not None:
+        plan_files = [str(name) for name in build_plan.get("output_files") or []]
+        plan_deliverable = str(build_plan.get("deliverable") or "")
+        remaining = [
+            step
+            for step in build_plan.get("steps") or []
+            if isinstance(step, dict)
+            and not step.get("needs_person")
+            and office_build.step_target(step, plan_files, plan_deliverable)
+            is None
+        ]
+
+        if not remaining:
+            return _finish_office_job(job_path, payload)
 
     chosen_route = None
     client = llm
@@ -1313,7 +1539,7 @@ def run_desk_task(
     error = ""
     final_summary = ""
     question = ""
-    history: list[dict[str, Any]] = []
+    history: list[dict[str, Any]] = payload["history"]
     review_waits: list[dict[str, Any]] = []
     review_timeout = resolve_review_timeout(env)
     stopped_early = False
