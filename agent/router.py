@@ -403,8 +403,11 @@ def create_route_llm(
             str(values.get("LLM_BASE_URL") or "").strip()
             or "https://generativelanguage.googleapis.com/v1beta/openai"
         )
+        # LLM_MODEL wins. Without it, reuse the Gemini model the user already
+        # configured for vision before the old built-in default.
         model = (
             str(values.get("LLM_MODEL") or "").strip()
+            or str(values.get("LLM_VISION_MODEL") or "").strip()
             or "gemini-2.0-flash"
         )
 
