@@ -91,7 +91,6 @@ XLSX_VALUES = [
     "число B3: 33000",
     "диаграмма: гистограмма; данные B2:B3; категории A2:A3; заголовок Выручка филиалов",
     "диаграмма: круговая; данные B2:B3; заголовок Доли",
-    "лишняя строка без директивы",
     XLSX_NAME,
 ]
 
@@ -213,8 +212,38 @@ class DirectiveParserTests(unittest.TestCase):
                 "title": "Выручка",
             },
         )
+        self.assertEqual(
+            office_build.parse_xlsx_value("вставить столбец: перед B"),
+            {"op": "insert_cols", "col": "B"},
+        )
+        self.assertEqual(
+            office_build.parse_xlsx_value("вставить строку: перед 5"),
+            {"op": "insert_rows", "row": 5},
+        )
+        self.assertEqual(
+            office_build.parse_xlsx_value("вставить столбец перед A"),
+            {"op": "insert_cols", "col": "A"},
+        )
+        self.assertIsNone(office_build.parse_xlsx_value("вставить столбец: перед 5"))
+        self.assertIsNone(office_build.parse_xlsx_value("вставить столбец"))
         self.assertIsNone(office_build.parse_xlsx_value("ячейקה C4: Аванс"))
         self.assertIsNone(office_build.parse_xlsx_value("просто текст"))
+        self.assertEqual(
+            office_build.shift_formula("=B5+B5*$B$1/100", col_at=2),
+            "=C5+C5*$C$1/100",
+        )
+        self.assertEqual(
+            office_build.shift_formula("=СУММ(B2:B4)", row_at=2),
+            "=СУММ(B3:B5)",
+        )
+        self.assertEqual(
+            office_build.shift_formula("=B5*0.4", col_at=3),
+            "=B5*0.4",
+        )
+        self.assertEqual(
+            office_build.shift_formula("=LOG10(B2)+A1", col_at=2),
+            "=LOG10(C2)+A1",
+        )
 
 
 class DocxBuilderTests(unittest.TestCase):
@@ -313,10 +342,15 @@ class DocxBuilderTests(unittest.TestCase):
         result = office_build.build_job(job, docx_plan(values=values))
 
         entry = result["steps"][0]
-        self.assertEqual(entry["status"], "built")
+        self.assertEqual(entry["status"], "failed")
         self.assertTrue(any("рисунок не найден" in note for note in entry["notes"]))
         self.assertEqual(entry["skipped"][0]["value"], "рисунок: image.png")
+        self.assertEqual(entry["rejected"][0]["value"], "рисунок: image.png")
+        self.assertIn("rejected values", entry["error"])
+        self.assertIn("input", entry["rejected"][0]["reason"])
         self.assertEqual(entry["applied"], 1)
+        self.assertEqual(result["built_steps"], [])
+        self.assertTrue((job / "output" / DOCX_NAME).is_file())
 
     def test_picture_outside_inputs_is_refused(self) -> None:
         job = write_office_job(self.root / "outside", docx_plan())
@@ -332,10 +366,39 @@ class DocxBuilderTests(unittest.TestCase):
 
         entry = result["steps"][0]
         self.assertEqual(entry["applied"], 1)
-        self.assertEqual(len(entry["skipped"]), 2)
-        self.assertTrue(all("нужно только имя файла" in item["reason"] for item in entry["skipped"]))
+        self.assertEqual(entry["status"], "failed")
+        self.assertEqual(len(entry["rejected"]), 2)
+        self.assertTrue(all("нужно только имя файла" in item["reason"] for item in entry["rejected"]))
         doc = Document(str(job / "output" / DOCX_NAME))
         self.assertEqual(len(doc.inline_shapes), 0)
+
+    def test_unknown_word_directive_fails_the_step(self) -> None:
+        job = write_job(self.root / "badword", docx_plan())
+        values = ["заголовок 1: Введение", "ячейка A1: Текст", "абзац: Цель: изучить»"]
+
+        result = office_build.build_job(job, docx_plan(values=values))
+
+        entry = result["steps"][0]
+        self.assertEqual(entry["status"], "failed")
+        self.assertEqual(entry["applied"], 2)
+        self.assertEqual(
+            [item["value"] for item in entry["rejected"]],
+            ["ячейка A1: Текст"],
+        )
+        self.assertEqual(entry["rejected"][0]["reason"], "unknown Word directive")
+        self.assertIn("ячейка A1", result["steps"][0]["error"])
+
+    def test_picture_from_the_input_folder_with_plain_name(self) -> None:
+        job = write_job(self.root / "realpic", docx_plan())
+        (job / "input").mkdir()
+        Image.new("RGB", (60, 40), (0, 0, 255)).save(job / "input" / "picture_1.png")
+        values = ["заголовок 1: Введение", "рисунок: picture_1.png"]
+
+        result = office_build.build_job(job, docx_plan(values=values))
+
+        self.assertEqual(result["steps"][0]["status"], "built")
+        doc = Document(str(job / "output" / DOCX_NAME))
+        self.assertEqual(len(doc.inline_shapes), 1)
 
     def test_needs_person_step_is_skipped_and_reported(self) -> None:
         plan = docx_plan(values=["заголовок 1: Введение"])
@@ -385,11 +448,12 @@ class XlsxBuilderTests(unittest.TestCase):
         self.assertEqual(result["files"], [XLSX_NAME])
         entry = result["steps"][0]
         self.assertEqual(entry["status"], "built")
-        self.assertEqual(entry["applied"], len(XLSX_VALUES) - 2)
+        self.assertEqual(entry["applied"], len(XLSX_VALUES) - 1)
         self.assertEqual(
             [item["value"] for item in entry["skipped"]],
-            ["лишняя строка без директивы", XLSX_NAME],
+            [XLSX_NAME],
         )
+        self.assertEqual(entry["skipped"][0]["reason"], "output file name")
         self.assertIn("Фамилия студента", result["needs_fill"])
 
         workbook = load_workbook(str(job / "output" / XLSX_NAME))
@@ -454,9 +518,74 @@ class XlsxBuilderTests(unittest.TestCase):
 
         entry = result["steps"][0]
         self.assertEqual(entry["applied"], 2)
+        self.assertEqual(entry["status"], "failed")
         self.assertEqual(
-            [item["value"] for item in entry["skipped"]], ["ячейקה C4: Аванс"]
+            [item["value"] for item in entry["rejected"]], ["ячейקה C4: Аванс"]
         )
+        self.assertEqual(entry["rejected"][0]["reason"], "unknown Excel directive")
+        self.assertIn("ячейקה C4", entry["error"])
+        self.assertEqual(result["built_steps"], [])
+
+    def test_plain_xlsx_value_fails_the_step(self) -> None:
+        job = write_job(self.root / "plain", xlsx_plan())
+        values = ["лист: Л", "ячейка A1: Оклад", "просто текст"]
+
+        result = office_build.build_job(job, xlsx_plan(values=values))
+
+        entry = result["steps"][0]
+        self.assertEqual(entry["status"], "failed")
+        self.assertEqual(entry["rejected"][0]["reason"], "not an Excel directive")
+        self.assertIn("rejected values", entry["error"])
+
+    def test_insert_column_and_row_shift_old_data_and_formulas(self) -> None:
+        plan = xlsx_plan()
+        plan["steps"] = [
+            {
+                "step": 1,
+                "action": f"Создание книги {XLSX_NAME}",
+                "details": "Данные",
+                "values": [
+                    "лист: Зарплата",
+                    "ячейка A1: Фамилия",
+                    "число B1: 15",
+                    "ячейка A2: Антонов",
+                    "число B2: 35000",
+                    "формула C2: =B2*0.4",
+                    "ширина A: 20",
+                    "объединить A4:B4",
+                ],
+                "needs_person": False,
+            },
+            {
+                "step": 2,
+                "action": f"Вставка столбца и строки в {XLSX_NAME}",
+                "details": "Новый столбец и строка",
+                "values": [
+                    "лист: Зарплата",
+                    "вставить столбец: перед A",
+                    "вставить строку: перед 2",
+                    "ячейка A1: Номер п/п",
+                    "число A2: 1",
+                ],
+                "needs_person": False,
+            },
+        ]
+        plan["check_criteria"] = ["Наличие формул и расчетов"]
+        job = write_job(self.root / "insert", plan)
+
+        result = office_build.build_job(job, plan)
+
+        self.assertEqual([e["status"] for e in result["steps"]], ["built", "built"])
+        sheet = load_workbook(str(job / "output" / XLSX_NAME))["Зарплата"]
+        self.assertEqual(sheet["A1"].value, "Номер п/п")
+        self.assertEqual(sheet["A2"].value, 1)
+        self.assertEqual(sheet["B1"].value, "Фамилия")
+        self.assertEqual(sheet["C1"].value, 15)
+        self.assertEqual(sheet["B3"].value, "Антонов")
+        self.assertEqual(sheet["C3"].value, 35000)
+        self.assertEqual(sheet["D3"].value, "=C3*0.4")
+        self.assertAlmostEqual(sheet.column_dimensions["B"].width, 20.0, places=1)
+        self.assertIn("B5:C5", [str(item) for item in sheet.merged_cells.ranges])
 
 
 class OfficeCheckTests(unittest.TestCase):
@@ -645,6 +774,62 @@ class OfficeCheckTests(unittest.TestCase):
         self.assertTrue(
             any("chart bar" in item for item in failed["failures"]),
             failed["failures"],
+        )
+
+    def insert_plan(self, second_values: list[str]) -> dict:
+        plan = xlsx_plan()
+        plan["check_criteria"] = ["Наличие формул и расчетов"]
+        plan["steps"] = [
+            {
+                "step": 1,
+                "action": f"Создание книги {XLSX_NAME}",
+                "details": "Данные",
+                "values": [
+                    "лист: Зарплата",
+                    "ячейка A1: Фамилия",
+                    "число B1: 15",
+                    "ячейка A2: Антонов",
+                    "число B2: 35000",
+                    "формула C2: =B2*0.4",
+                ],
+                "needs_person": False,
+            },
+            {
+                "step": 2,
+                "action": f"Вставка столбца в {XLSX_NAME}",
+                "details": "Новый столбец",
+                "values": [
+                    "лист: Зарплата",
+                    "вставить столбец: перед A",
+                    "вставить строку: перед 2",
+                    "ячейка A1: Номер п/п",
+                    "число A2: 1",
+                ]
+                + second_values,
+                "needs_person": False,
+            },
+        ]
+        return plan
+
+    def test_check_verifies_shifted_old_content(self) -> None:
+        job, result = self.build_and_check("shifted", self.insert_plan([]))
+
+        self.assertEqual(result["status"], "pass", result["failures"])
+        script = (job / "check_generated.py").read_text(encoding="utf-8")
+        self.assertIn("'address': 'B3'", script)
+        self.assertIn("'text': 'Антонов'", script)
+        self.assertIn("'value': 35000,", script)
+        self.assertIn("'formula': '=C3*0.4'", script)
+
+    def test_overwrite_after_insert_is_caught(self) -> None:
+        # Writing the header over the shifted surname column loses the surname.
+        plan = self.insert_plan(["ячейка B3: Фамилия"])
+        _, result = self.build_and_check("overwrite", plan)
+
+        self.assertEqual(result["status"], "fail")
+        self.assertTrue(
+            any("B3" in item and "Антонов" in item for item in result["failures"]),
+            result["failures"],
         )
 
     def test_needs_person_step_values_are_not_demanded_by_the_check(self) -> None:

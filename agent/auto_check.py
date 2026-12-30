@@ -511,6 +511,79 @@ def _xlsx_checks(
     return checks
 
 
+def _shift_office_checks(
+    checks: list[dict[str, Any]],
+    target: str,
+    *,
+    col_at: int | None = None,
+    row_at: int | None = None,
+) -> None:
+    """Move the checks made before an insert to the shifted addresses."""
+
+    from openpyxl.utils import column_index_from_string, get_column_letter
+
+    def shift_address(text: str) -> str:
+        match = re.fullmatch(
+            r"([A-Z]{1,3})([0-9]{1,7})(?::([A-Z]{1,3})([0-9]{1,7}))?",
+            str(text).strip().upper(),
+        )
+
+        if not match:
+            return text
+
+        def one(letters: str, digits: str) -> str:
+            col = column_index_from_string(letters)
+            row = int(digits)
+
+            if col_at is not None and col >= col_at:
+                col += 1
+
+            if row_at is not None and row >= row_at:
+                row += 1
+
+            return get_column_letter(col) + str(row)
+
+        if match.group(3):
+            return one(match.group(1), match.group(2)) + ":" + one(match.group(3), match.group(4))
+
+        return one(match.group(1), match.group(2))
+
+    def shift_letter(text: str) -> str:
+        if not re.fullmatch(r"[A-Z]{1,3}", str(text).strip().upper()):
+            return text
+
+        col = column_index_from_string(str(text).strip().upper())
+
+        if col_at is not None and col >= col_at:
+            col += 1
+
+        return get_column_letter(col)
+
+    for item in checks:
+        if item.get("file") != target or not str(item.get("kind") or "").startswith("xlsx_"):
+            continue
+
+        for key in ("address", "range"):
+            if isinstance(item.get(key), str) and item.get(key):
+                item[key] = shift_address(item[key])
+
+        if isinstance(item.get("formula"), str):
+            item["formula"] = office_build.shift_formula(
+                item["formula"], col_at=col_at, row_at=row_at
+            )
+
+        for key in ("first", "last"):
+            if isinstance(item.get(key), str) and item.get(key):
+                item[key] = shift_letter(item[key])
+
+        if isinstance(item.get("name"), str):
+            item["name"] = re.sub(
+                r"![A-Z]{1,3}[0-9]{1,7}(?::[A-Z]{1,3}[0-9]{1,7})?",
+                lambda match: "!" + shift_address(match.group(0)[1:]),
+                item["name"],
+            )
+
+
 def _office_facts(
     plan: dict[str, Any],
     files: list[str],
@@ -552,6 +625,12 @@ def _office_facts(
 
             if office_build.is_docx(target):
                 checks += _docx_checks(target, parsed)
+            elif parsed["op"] == "insert_cols":
+                _shift_office_checks(
+                    checks, target, col_at=office_build._col_index(parsed["col"])
+                )
+            elif parsed["op"] == "insert_rows":
+                _shift_office_checks(checks, target, row_at=int(parsed["row"]))
             else:
                 checks += _xlsx_checks(target, parsed, sheet_state)
 

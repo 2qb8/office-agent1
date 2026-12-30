@@ -126,6 +126,17 @@ HEIGHT_OP_RE = re.compile(
     r"^\s*высота\s+(?P<area>\d{1,5}(?::\d{1,5})?)\s*:\s*(?P<body>.+)$",
     re.IGNORECASE,
 )
+INSERT_COL_RE = re.compile(
+    r"^\s*вставить\s+столбец\s*:?\s*перед\s+(?P<col>[A-Za-z]{1,3})\b",
+    re.IGNORECASE,
+)
+INSERT_ROW_RE = re.compile(
+    r"^\s*вставить\s+строку\s*:?\s*перед\s+(?P<row>\d{1,7})\b",
+    re.IGNORECASE,
+)
+# A value that starts with something like "ключ:" and is not a known directive
+# is a rejected directive, not Word paragraph text.
+DIRECTIVE_HINT_RE = re.compile(r"^\s*[^\W\d_][\w .-]{0,40}\s*:", re.UNICODE)
 
 
 def is_docx(name: str) -> bool:
@@ -344,6 +355,16 @@ def parse_xlsx_value(value: str) -> dict[str, Any] | None:
     """One Excel directive as a dict, or None when value is plain text."""
 
     text = str(value).strip()
+    match = INSERT_COL_RE.match(text)
+
+    if match and not text[match.end():].strip(" ."):
+        return {"op": "insert_cols", "col": match.group("col").upper()}
+
+    match = INSERT_ROW_RE.match(text)
+
+    if match and not text[match.end():].strip(" ."):
+        return {"op": "insert_rows", "row": int(match.group("row"))}
+
     match = WIDTH_OP_RE.match(text)
 
     if match:
@@ -860,9 +881,14 @@ def _find_input(name: str, inputs_dir: Path | None) -> tuple[Path | None, str]:
         return None, f"рисунок не найден: {raw} (не файл изображения)"
 
     if inputs_dir is not None:
-        path = inputs_dir / raw
+        folders = [inputs_dir, inputs_dir.parent / "input", inputs_dir.parent / "inputs"]
 
-        if path.is_file():
+        for folder in folders:
+            path = folder / raw
+
+            if not path.is_file():
+                continue
+
             try:
                 size = path.stat().st_size
             except OSError as exc:
@@ -873,7 +899,7 @@ def _find_input(name: str, inputs_dir: Path | None) -> tuple[Path | None, str]:
 
             return path, ""
 
-    return None, f"рисунок не найден: {raw}"
+    return None, f"рисунок не найден: {raw} (нет файла {raw} в папке input)"
 
 
 def docx_apply(
@@ -941,6 +967,10 @@ def docx_apply(
         parsed = parse_docx_value(value)
 
         if parsed is None:
+            if DIRECTIVE_HINT_RE.match(value):
+                skipped.append({"value": value, "reason": "unknown Word directive"})
+                continue
+
             new_paragraph(value)
             applied.append(value)
             continue
@@ -1235,6 +1265,157 @@ def _style_align(cell: Any, *, horizontal: str | None = None,
     )
 
 
+CELL_REF_RE = re.compile(
+    r"(?<![A-Za-zА-Яа-яЁё0-9_!$])(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?![A-Za-zА-Яа-яЁё0-9_(])"
+)
+
+
+def shift_formula(
+    formula: str,
+    *,
+    col_at: int | None = None,
+    row_at: int | None = None,
+) -> str:
+    """Move A1 references of a formula right/down after an insert."""
+
+    from openpyxl.utils import column_index_from_string, get_column_letter
+
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return formula
+
+    if col_at is None and row_at is None:
+        return formula
+
+    def replace(match: re.Match[str]) -> str:
+        col_before, letters, row_before, digits = match.groups()
+
+        try:
+            col = column_index_from_string(letters.upper())
+        except Exception:
+            return match.group(0)
+
+        row = int(digits)
+
+        if col_at is not None and col >= col_at:
+            col += 1
+
+        if row_at is not None and row >= row_at:
+            row += 1
+
+        return f"{col_before}{get_column_letter(col)}{row_before}{row}"
+
+    return CELL_REF_RE.sub(replace, formula)
+
+
+def _shift_sheet_cols(ws: Any, idx: int) -> None:
+    """Insert one column before idx; shift merges, widths and formulas."""
+
+    from openpyxl.utils import get_column_letter, range_boundaries
+
+    merged = [str(item) for item in ws.merged_cells.ranges]
+
+    for area in merged:
+        ws.unmerge_cells(area)
+
+    ws.insert_cols(idx)
+
+    for area in merged:
+        min_col, min_row, max_col, max_row = range_boundaries(area)
+
+        if min_col >= idx:
+            min_col += 1
+            max_col += 1
+        elif max_col >= idx:
+            max_col += 1
+
+        ws.merge_cells(
+            start_row=min_row,
+            start_column=min_col,
+            end_row=max_row,
+            end_column=max_col,
+        )
+
+    dims = [
+        (dim.min, dim.max, dim.width, bool(dim.hidden))
+        for dim in list(ws.column_dimensions.values())
+        if dim.width or dim.hidden
+    ]
+    ws.column_dimensions.clear()
+
+    for first, last, width, hidden in dims:
+        first = int(first or 1)
+        last = int(last or first)
+
+        if first >= idx:
+            first += 1
+            last += 1
+        elif last >= idx:
+            last += 1
+
+        dim = ws.column_dimensions[get_column_letter(first)]
+
+        if last != first:
+            dim.min = first
+            dim.max = last
+
+        dim.width = width
+        dim.hidden = hidden
+
+    for row in ws.iter_rows():
+        for cell in row:
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                cell.value = shift_formula(cell.value, col_at=idx)
+
+
+def _shift_sheet_rows(ws: Any, idx: int) -> None:
+    """Insert one row before idx; shift merges, heights and formulas."""
+
+    from openpyxl.utils import range_boundaries
+
+    merged = [str(item) for item in ws.merged_cells.ranges]
+
+    for area in merged:
+        ws.unmerge_cells(area)
+
+    ws.insert_rows(idx)
+
+    for area in merged:
+        min_col, min_row, max_col, max_row = range_boundaries(area)
+
+        if min_row >= idx:
+            min_row += 1
+            max_row += 1
+        elif max_row >= idx:
+            max_row += 1
+
+        ws.merge_cells(
+            start_row=min_row,
+            start_column=min_col,
+            end_row=max_row,
+            end_column=max_col,
+        )
+
+    heights = [
+        (int(dim.index or 1), dim.height, bool(dim.hidden))
+        for dim in list(ws.row_dimensions.values())
+        if dim.height or dim.hidden
+    ]
+    ws.row_dimensions.clear()
+
+    for index, height, hidden in heights:
+        if index >= idx:
+            index += 1
+
+        dim = ws.row_dimensions[index]
+        dim.height = height
+        dim.hidden = hidden
+
+    for row in ws.iter_rows():
+        for cell in row:
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                cell.value = shift_formula(cell.value, row_at=idx)
+
+
 def xlsx_apply(
     wb: Any,
     values: list[Any],
@@ -1315,7 +1496,12 @@ def xlsx_apply(
         parsed = parse_xlsx_value(value)
 
         if parsed is None:
-            skipped.append({"value": value, "reason": "not an Excel directive"})
+            reason = (
+                "unknown Excel directive"
+                if DIRECTIVE_HINT_RE.match(value)
+                else "not an Excel directive"
+            )
+            skipped.append({"value": value, "reason": reason})
             continue
 
         op = parsed["op"]
@@ -1440,6 +1626,14 @@ def xlsx_apply(
 
                     for cell in _range_cells(ws, parsed["range"]):
                         cell.fill = fill
+                elif op == "insert_cols":
+                    ws = state["sheet"] or default_sheet()
+                    state["first_touched"] = True
+                    _shift_sheet_cols(ws, _col_index(parsed["col"]))
+                elif op == "insert_rows":
+                    ws = state["sheet"] or default_sheet()
+                    state["first_touched"] = True
+                    _shift_sheet_rows(ws, int(parsed["row"]))
                 elif op == "header":
                     ws.oddHeader.center.text = parsed["text"]
                 elif op == "footer":
@@ -1487,6 +1681,21 @@ def xlsx_apply(
 # ----------------------------------------------------------------------
 
 
+def _rejected(skipped: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Values the builder did not apply (the output file name is not one)."""
+
+    return [item for item in skipped if item.get("reason") != "output file name"]
+
+
+def _rejected_text(rejected: list[dict[str, str]]) -> str:
+    parts = [
+        f"«{str(item.get('value'))[:80]}» — {item.get('reason')}"
+        for item in rejected[:5]
+    ]
+    more = f" (+{len(rejected) - 5} more)" if len(rejected) > 5 else ""
+    return "rejected values: " + "; ".join(parts) + more
+
+
 def build_job(
     job: Path,
     plan: dict[str, Any] | None = None,
@@ -1511,7 +1720,7 @@ def build_job(
     deliverable = str(plan.get("deliverable") or "")
     output = job / "output"
     output.mkdir(parents=True, exist_ok=True)
-    inputs = job / "inputs"
+    inputs = job / "input"
     steps_result: list[dict[str, Any]] = []
     built_steps: list[int] = []
     needs_fill: list[str] = []
@@ -1556,10 +1765,18 @@ def build_job(
                     document, values, files=files, inputs_dir=inputs
                 )
 
+                rejected = _rejected(result["skipped"])
+
                 if not result["applied"] and not path.is_file():
-                    entry["status"] = "skipped"
-                    entry["reason"] = "no Word directive in the step values"
-                    entry["skipped"] = result["skipped"]
+                    if rejected:
+                        entry["status"] = "failed"
+                        entry["error"] = _rejected_text(rejected)
+                        entry["rejected"] = rejected
+                    else:
+                        entry["status"] = "skipped"
+                        entry["reason"] = "no Word directive in the step values"
+                        entry["skipped"] = result["skipped"]
+
                     steps_result.append(entry)
                     continue
 
@@ -1572,10 +1789,18 @@ def build_job(
                 )
                 result = xlsx_apply(workbook, values, files=files)
 
+                rejected = _rejected(result["skipped"])
+
                 if not result["applied"] and not path.is_file():
-                    entry["status"] = "skipped"
-                    entry["reason"] = "no Excel directive in the step values"
-                    entry["skipped"] = result["skipped"]
+                    if rejected:
+                        entry["status"] = "failed"
+                        entry["error"] = _rejected_text(rejected)
+                        entry["rejected"] = rejected
+                    else:
+                        entry["status"] = "skipped"
+                        entry["reason"] = "no Excel directive in the step values"
+                        entry["skipped"] = result["skipped"]
+
                     steps_result.append(entry)
                     continue
 
@@ -1589,10 +1814,19 @@ def build_job(
         entry["applied"] = len(result["applied"])
         entry["skipped"] = result["skipped"]
         entry["notes"] = result["notes"]
+        rejected = _rejected(result["skipped"])
 
         for item in result["needs_fill"]:
             if item not in needs_fill:
                 needs_fill.append(item)
+
+        if rejected:
+            # A value that did not parse means the step is not built as asked.
+            entry["status"] = "failed"
+            entry["error"] = _rejected_text(rejected)
+            entry["rejected"] = rejected
+            steps_result.append(entry)
+            continue
 
         if target not in built_files:
             built_files.append(target)

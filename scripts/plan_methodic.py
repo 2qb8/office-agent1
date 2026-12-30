@@ -77,6 +77,13 @@ def main() -> int:
         f"(vision: {'yes' if result['vision'] else 'no'}), "
         f"pages needing a person: {needs}"
     )
+    print(
+        "Picture files in input/: "
+        + (", ".join(result.get("pictures") or []) or "none")
+    )
+
+    for note in result.get("picture_notes") or []:
+        print(f"Picture rule: step {note} -> needs_person")
     print(f"Model: {result['provider']} / {result['model']}")
     for step in plan["steps"]:
         if step.get("needs_person"):

@@ -633,6 +633,94 @@ class MethodicPlannerTests(unittest.TestCase):
         self.assertEqual(saved["source"]["images_sent"], 1)
         self.assertTrue(saved["source"]["vision"])
 
+    def test_picture_files_are_exported_and_named_in_the_message(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            pdf = Path(temp) / "picture.pdf"
+            pdf.write_bytes(build_pdf_with_images("Look at the table", 2))
+            job = Path(temp) / "job"
+            llm = FakeLLM([json.dumps(VALID_PLAN, ensure_ascii=False)])
+
+            result = methodic_plan.create_job_plan(pdf, job, llm=llm)
+            content = llm.calls[0]["messages"][1]["content"]
+            message = content[0]["text"] if isinstance(content, list) else content
+            saved = json.loads((job / "plan.json").read_text(encoding="utf-8"))
+
+            self.assertEqual(result["pictures"], ["picture_1.png", "picture_2.png"])
+            self.assertTrue((job / "input" / "picture_1.png").is_file())
+            self.assertTrue((job / "input" / "picture_2.png").is_file())
+            self.assertIn("файл picture_1.png", message)
+            self.assertIn("job input folder", message)
+            self.assertNotIn("image.png", message)
+            self.assertEqual(saved["source"]["pictures"], ["picture_1.png", "picture_2.png"])
+
+    def test_invented_picture_name_sends_the_step_to_a_person(self) -> None:
+        plan = copy.deepcopy(VALID_PLAN)
+        plan["steps"][1]["values"] = ["заголовок 1: Введение", "рисунок: image.png"]
+
+        changed = methodic_plan._enforce_picture_rule(plan, ["picture_1.png"])
+
+        self.assertEqual(changed, ["2: image.png"])
+        self.assertTrue(plan["steps"][1]["needs_person"])
+        self.assertIn("image.png", plan["steps"][1]["details"])
+        self.assertIn("input", plan["steps"][1]["details"])
+
+    def test_real_picture_name_keeps_the_step_automatic(self) -> None:
+        plan = copy.deepcopy(VALID_PLAN)
+        plan["steps"][1]["values"] = ["рисунок: picture_1.png"]
+
+        changed = methodic_plan._enforce_picture_rule(plan, ["picture_1.png"])
+
+        self.assertEqual(changed, [])
+        self.assertFalse(plan["steps"][1].get("needs_person"))
+
+    def test_message_without_pictures_forbids_picture_values(self) -> None:
+        methodic = {
+            "name": "lab.pdf",
+            "pages": 1,
+            "text": "--- Страница 1 ---\nТекст",
+            "images": [],
+        }
+
+        message = methodic_plan.user_message(methodic, send_images=True)
+
+        self.assertIn("No pictures were extracted", message)
+        self.assertIn("needs_person true", message)
+
+    def test_all_pictures_are_sent_and_later_ones_are_smaller(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "many.pdf"
+            path.write_bytes(build_pdf_with_images("Many pictures", 10))
+            calls: list[tuple[int | None, int | None]] = []
+            original = methodic_plan._prepare_image
+
+            def spy(pil, max_side=None, max_bytes=None):
+                calls.append((max_side, max_bytes))
+                return original(pil, max_side, max_bytes)
+
+            with unittest.mock.patch.object(methodic_plan, "_prepare_image", side_effect=spy):
+                methodic = methodic_plan.read_methodic(path)
+
+        self.assertEqual(len(methodic["images"]), 10)
+        self.assertEqual(methodic["images"][0]["name"], "picture_1.png")
+        self.assertEqual(methodic["images"][-1]["name"], "picture_10.png")
+        self.assertNotIn("не отправлены", methodic["text"])
+        self.assertEqual(
+            calls[0], (methodic_plan.MAX_IMAGE_SIDE, methodic_plan.MAX_IMAGE_BYTES)
+        )
+        self.assertEqual(
+            calls[-1], (methodic_plan.SMALL_IMAGE_SIDE, methodic_plan.SMALL_IMAGE_BYTES)
+        )
+        self.assertGreater(methodic_plan.MAX_IMAGES, 10)
+
+    def test_prepare_image_respects_smaller_limits(self) -> None:
+        big = Image.effect_noise((1200, 1200), 100).convert("RGB")
+
+        data, mime, width, height = methodic_plan._prepare_image(big, 300, 40_000)
+
+        self.assertEqual(mime, "image/jpeg")
+        self.assertLessEqual(max(width, height), 300)
+        self.assertLessEqual(len(data), 40_000)
+
     def test_hostile_file_name_stays_on_one_line_inside_the_data_rules(self) -> None:
         message = methodic_plan.user_message(
             {

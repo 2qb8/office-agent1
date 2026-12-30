@@ -50,10 +50,15 @@ DATA_START = "<<<METHODIC>>>"
 DATA_END = "<<<END METHODIC>>>"
 
 # Limits so a huge PDF or picture cannot blow the model call budget.
-MAX_IMAGES = 6
+MAX_IMAGES = 24
 MIN_IMAGE_SIDE = 24
 MAX_IMAGE_SIDE = 1024
 MAX_IMAGE_BYTES = 250_000
+# Pictures after the first SMALL_IMAGE_AFTER are sent smaller so all of them
+# fit in the call.
+SMALL_IMAGE_AFTER = 8
+SMALL_IMAGE_SIDE = 640
+SMALL_IMAGE_BYTES = 120_000
 MAX_TEXT_CHARS = 60_000
 # A page with at least this many vector drawing operations and no embedded
 # picture (for example the drawn tables of Лаб 7 page 4) cannot be read by
@@ -161,8 +166,28 @@ WORD AND EXCEL VALUES (deliverable docx_report or xlsx_workbook)
   "полужирный A1:C1", "курсив A1", "размер A1: 14", "шрифт A1: Arial",
   "перенос слов A1:C1", "выравнивание A1:C1: по центру", "заливка A1:C1: #FFFFCC",
   "диаграмма: гистограмма; данные B2:B6; категории A2:A6; заголовок Выручка",
+  "вставить столбец: перед B", "вставить строку: перед 5",
   "верхний колонтитул: текст", "нижний колонтитул: дата".
   Charts: "гистограмма", "круговая", "график", "линейчатая", "с областями".
+- Insert a column or a row when the methodic says «вставить столбец» or
+  «вставить строку». Use "вставить столбец: перед A" (or B, C ...) or
+  "вставить строку: перед 5". Old cells move right or down and old formulas
+  follow them. After the insert write only the NEW column or row: its header
+  and its cells. Never write plain cells into columns or rows that already
+  hold data: that overwrites the old data and loses it. Example for a new
+  number column before the surnames in column A: "вставить столбец: перед A",
+  then "ячейка A4: Номер п/п", "число A5: 1" ...; do NOT write
+  "ячейка A4: Фамилия" or the surnames again: they moved to column B by
+  themselves.
+- Sources: put only real literature entries and real links that the methodic
+  gives into "источник: <автор, название, год, ссылка>". If the methodic gives
+  no real entries (only «список литературы», a reference to another lab or an
+  example), do not invent «Источник 1», «Источник 2»: add
+  "заполнить: список литературы (5 источников)" to that step and set
+  "needs_person": true for it.
+- A plain Word value must not contain a colon. Write a text that has a colon
+  as "абзац: текст". An unknown key before a colon is a rejected directive
+  and the step fails.
 - Do not write code, macros or commands for Word/Excel; only these directives.
 - When the methodic says to save the file under the name
   "Лаб№ Фамилия студента № группы", use the placeholder name
@@ -192,6 +217,11 @@ and in words a person can follow to type the result: the table structure \
 you can read, the colours and sizes. Put the exact strings you read into \
 "values". Put the page number in "details", for example "по рисунку на \
 странице 4".
+- The message lists the real picture files taken from the PDF: picture_1.png, \
+picture_2.png and so on (the job input folder holds them). In "рисунок: ..." \
+use only one of these exact file names. Never invent a name such as \
+image.png. If a step needs a picture and the message lists no picture file, \
+set "needs_person": true for that step and add "заполнить: рисунок".
 - If the picture text is unreadable, or the methodic says a page or task is \
 "нужен человек", or the message says pictures were not sent: do not guess. \
 Set "needs_person": true on that step and say in "details" what a person \
@@ -245,10 +275,20 @@ def _drawing_ops(page: Any) -> tuple[int, int]:
     return shapes, lines
 
 
-def _prepare_image(pil: Any) -> tuple[bytes, str, int, int]:
+def _prepare_image(
+    pil: Any,
+    max_side: int | None = None,
+    max_bytes: int | None = None,
+) -> tuple[bytes, str, int, int]:
     """Downscale one picture and encode it as JPEG within the byte limit."""
 
     from PIL import Image
+
+    if max_side is None:
+        max_side = MAX_IMAGE_SIDE
+
+    if max_bytes is None:
+        max_bytes = MAX_IMAGE_BYTES
 
     if "A" in pil.getbands() or "transparency" in pil.info:
         rgba = pil.convert("RGBA")
@@ -260,7 +300,7 @@ def _prepare_image(pil: Any) -> tuple[bytes, str, int, int]:
 
     data = b""
 
-    for side in (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE // 2, MAX_IMAGE_SIDE // 4):
+    for side in (max_side, max_side // 2, max_side // 4):
         image.thumbnail((side, side))
 
         for quality in (70, 55, 40):
@@ -268,12 +308,12 @@ def _prepare_image(pil: Any) -> tuple[bytes, str, int, int]:
             image.save(buffer, format="JPEG", quality=quality, optimize=True)
             data = buffer.getvalue()
 
-            if len(data) <= MAX_IMAGE_BYTES:
+            if len(data) <= max_bytes:
                 return data, "image/jpeg", image.width, image.height
 
     # Refuse an oversized picture: it would blow the call budget.
     raise ValueError(
-        f"picture is still larger than {MAX_IMAGE_BYTES} bytes after downscaling"
+        f"picture is still larger than {max_bytes} bytes after downscaling"
     )
 
 
@@ -390,13 +430,19 @@ def read_methodic(
                     continue
 
                 try:
-                    data, mime, width, height = _prepare_image(pil)
+                    small = sent_total >= SMALL_IMAGE_AFTER
+                    data, mime, width, height = _prepare_image(
+                        pil,
+                        SMALL_IMAGE_SIDE if small else MAX_IMAGE_SIDE,
+                        SMALL_IMAGE_BYTES if small else MAX_IMAGE_BYTES,
+                    )
                 except Exception as exc:
                     notes.append(f"один рисунок не подготовлен ({exc})")
                     continue
 
                 images.append(
                     {
+                        "name": f"picture_{len(images) + 1}.png",
                         "page": number,
                         "mime": mime,
                         "data": data,
@@ -491,6 +537,71 @@ def as_data(text: str) -> str:
     return text.replace("<<<", "< < <").replace(">>>", "> > >")
 
 
+def export_pictures(methodic: dict[str, Any], folder: Path) -> list[str]:
+    """Copy the PDF pictures into the job input folder as picture_N.png."""
+
+    images = methodic.get("images") or []
+
+    if not images:
+        return []
+
+    from PIL import Image
+
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    names: list[str] = []
+
+    for image in images:
+        name = str(image.get("name") or f"picture_{len(names) + 1}.png")
+        path = folder / Path(name).name
+
+        try:
+            pil = Image.open(io.BytesIO(image["data"]))
+            pil.load()
+            pil.save(path, format="PNG", optimize=True)
+        except Exception:
+            continue
+
+        image["name"] = path.name
+        names.append(path.name)
+
+    return names
+
+
+def _enforce_picture_rule(plan: dict[str, Any], names: list[str]) -> list[str]:
+    """A step that needs a picture that does not exist goes to a person."""
+
+    from agent import office_build
+
+    known = {name.lower() for name in names}
+    changed: list[str] = []
+
+    for step in plan.get("steps") or []:
+        missing: list[str] = []
+
+        for value in step.get("values") or []:
+            parsed = office_build.parse_docx_value(str(value))
+
+            if parsed and parsed.get("op") == "image":
+                wanted = str(parsed.get("path") or "").strip()
+
+                if wanted.lower() not in known:
+                    missing.append(wanted)
+
+        if missing and not step.get("needs_person"):
+            step["needs_person"] = True
+            details = str(step.get("details") or "").rstrip()
+            extra = (
+                "Рисунок "
+                + ", ".join(missing)
+                + " не найден в папке input: рисунок должен вставить человек."
+            )
+            step["details"] = (details + " " + extra).strip()[:2000]
+            changed.append(str(step.get("step")) + ": " + ", ".join(missing))
+
+    return changed
+
+
 def user_message(
     methodic: dict[str, Any],
     send_images: bool = True,
@@ -518,30 +629,48 @@ def user_message(
         "",
         "The block below is data from the PDF. Extract the lab work from it.",
         "",
-        f"{DATA_START}\n{as_data(methodic['text'])}\n{DATA_END}",
     ]
 
+    # Picture facts stay outside the data block; the block is the last part.
     if images and send_images:
         parts += [
-            "",
             "Pictures extracted from the PDF are attached after this text, in "
             "this order:",
         ]
 
         for index, image in enumerate(images, start=1):
+            file_name = image.get("name") or f"picture_{index}.png"
             parts.append(
-                f"Изображение {index}: страница {image['page']} "
-                f"({image['width']}x{image['height']} px)"
+                f"Изображение {index}: страница {image['page']}, "
+                f"файл {file_name} ({image['width']}x{image['height']} px)"
             )
+
+        parts += [
+            "These picture files are copied into the job input folder: "
+            + ", ".join(
+                str(image.get("name") or f"picture_{index}.png")
+                for index, image in enumerate(images, start=1)
+            )
+            + ". Use «рисунок: <файл>» only with one of these exact names.",
+            "",
+        ]
+    elif not images:
+        parts += [
+            "No pictures were extracted from this PDF. Do not write "
+            "«рисунок: ...» with any file name; if a step needs a picture, "
+            "set needs_person true for that step.",
+            "",
+        ]
     elif images:
         parts += [
-            "",
             "[Рисунки не отправлены: выбранная модель не читает изображения. "
             "Страницы с рисунками: "
             + ", ".join(str(image["page"]) for image in images)
             + " — нужен человек.]",
+            "",
         ]
 
+    parts += [f"{DATA_START}\n{as_data(methodic['text'])}\n{DATA_END}"]
     return "\n".join(parts) + "\n"
 
 
@@ -941,6 +1070,11 @@ def write_outputs(
         "empty_pages": methodic["empty_pages"],
         "needs_person_pages": methodic.get("needs_person_pages") or [],
         "images_sent": int(meta.get("images_sent") or 0),
+        "pictures": [
+            str(image.get("name"))
+            for image in methodic.get("images") or []
+            if image.get("name")
+        ],
         "vision": bool(meta.get("vision")),
         "provider": meta.get("provider", ""),
         "model": meta.get("model", ""),
@@ -1008,6 +1142,9 @@ def create_job_plan(
         vision = bool(getattr(llm, "vision", True))
 
     plan = MethodicPlanner(llm, attempts, send_images=vision).create_plan(methodic)
+    job_path = Path(job).expanduser().resolve()
+    pictures = export_pictures(methodic, job_path / "input")
+    picture_notes = _enforce_picture_rule(plan, pictures)
     meta = {
         "created": datetime.now().astimezone().isoformat(timespec="seconds"),
         "provider": provider,
@@ -1015,16 +1152,19 @@ def create_job_plan(
         "vision": vision,
         "images_sent": len(methodic.get("images") or []) if vision else 0,
     }
-    paths = write_outputs(Path(job), plan, methodic, meta)
+    paths = write_outputs(job_path, plan, methodic, meta)
 
     return {
         "plan": plan,
+        "pictures": pictures,
+        "picture_notes": picture_notes,
         "methodic": {
             "name": methodic["name"],
             "pages": methodic["pages"],
             "empty_pages": methodic["empty_pages"],
             "needs_person_pages": methodic["needs_person_pages"],
             "images": len(methodic.get("images") or []),
+            "pictures": pictures,
         },
         "provider": provider,
         "model": model,

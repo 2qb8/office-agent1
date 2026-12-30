@@ -1084,6 +1084,12 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
                 + (f" error={str(entry.get('error'))[:240]}" if entry.get("error") else "")
             )
 
+            for item in entry.get("rejected") or []:
+                lines.append(
+                    f"Build step {entry.get('step')} REJECTED: "
+                    f"{str(item.get('value'))[:160]} — {item.get('reason')}"
+                )
+
         for item in build_info.get("needs_fill") or []:
             lines.append(f"NEEDS FILL: {item}")
 
@@ -1304,6 +1310,11 @@ def _run_build_phase(
                 **(
                     {"error": entry.get("error")}
                     if entry.get("error")
+                    else {}
+                ),
+                **(
+                    {"rejected": entry.get("rejected")}
+                    if entry.get("rejected")
                     else {}
                 ),
             }
