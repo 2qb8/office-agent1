@@ -63,12 +63,24 @@ def main() -> int:
     plan = result["plan"]
     methodic = result["methodic"]
     empty = ", ".join(str(number) for number in methodic["empty_pages"]) or "none"
+    needs = (
+        ", ".join(str(number) for number in methodic["needs_person_pages"])
+        or "none"
+    )
 
     print(
         f"Methodic: {methodic['name']} ({methodic['pages']} page(s), "
         f"pages without text: {empty})"
     )
+    print(
+        f"Pictures: {len(methodic['images'])} sent to the vision model "
+        f"(vision: {'yes' if result['vision'] else 'no'}), "
+        f"pages needing a person: {needs}"
+    )
     print(f"Model: {result['provider']} / {result['model']}")
+    for step in plan["steps"]:
+        if step.get("needs_person"):
+            print(f"Needs person: step {step['step']} - {step['action']}")
     print(f"Title: {plan['title']}")
     print(
         f"Deliverable: {plan['deliverable']} "

@@ -256,6 +256,64 @@ class CheckGeneratorTests(unittest.TestCase):
         self.assertIn("page.htm: font Arial present", script)
         self.assertEqual(result["status"], "pass")
 
+    def test_step_values_become_checks_and_needs_person_is_reported(self) -> None:
+        plan = copy.deepcopy(PLAN)
+        plan["steps"][0]["values"] = [
+            "«Список группы»",
+            "#006699",
+            "border=1",
+            "Ячейка 2.1",
+            "&nbsp;",
+            "rowspan=4",
+        ]
+        plan["steps"][1]["values"] = []
+        plan["steps"][1]["needs_person"] = True
+        job = write_job(self.root / "values", plan)
+        write_clean(job)
+        auto_check.generate_check(job)
+        script = (job / "check_generated.py").read_text(encoding="utf-8")
+
+        self.assertIn("page.htm: text ««Список группы»» present", script)
+        self.assertIn("page.htm: #006699 present", script)
+        self.assertIn("page.htm: attribute border=1 present", script)
+        self.assertIn("page.htm: text «Ячейка 2.1» present", script)
+        self.assertIn("page.htm: attribute rowspan=4 present", script)
+
+        clean = auto_check.run_check(job)
+        self.assertEqual(clean["status"], "fail")
+        self.assertTrue(
+            any("attribute rowspan=4 present" in item for item in clean["failures"])
+        )
+        self.assertEqual(
+            clean["needs_person_items"], ["2. Создание файла second.htm"]
+        )
+
+        # The clean page has no rowspan=4 cell, so give it one and retry.
+        (job / "output" / "page.htm").write_text(
+            PAGE_HTML.replace(
+                '<td colspan="2" height="112">',
+                '<td colspan="2" rowspan="4" height="112">',
+            ),
+            encoding="utf-8",
+        )
+        result = auto_check.run_check(job)
+        self.assertEqual(result["status"], "pass", result["failures"])
+        self.assertEqual(
+            result["needs_person_items"], ["2. Создание файла second.htm"]
+        )
+
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [sys.executable, str(job / "check_generated.py")],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertIn("NEEDS PERSON (a person must do this step)", proc.stdout)
+
     def test_uncheckable_criterion_is_reported_not_checked(self) -> None:
         job, result = self.make("criteria")
 

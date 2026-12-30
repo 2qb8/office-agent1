@@ -1050,6 +1050,11 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
                     f"Check round {number} NOT CHECKED: {str(name)[:240]}"
                 )
 
+            for name in item.get("needs_person_items") or []:
+                lines.append(
+                    f"Check round {number} NEEDS PERSON: {str(name)[:240]}"
+                )
+
         final = check_info.get("final") or {}
         lines.append(
             f"Check final: status={final.get('status')} "
@@ -1111,6 +1116,7 @@ def _run_check_round(
         "not_checked": 0,
         "failures": [],
         "not_checked_items": [],
+        "needs_person_items": [],
     }
 
     try:

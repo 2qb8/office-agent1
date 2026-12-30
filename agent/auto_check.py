@@ -186,6 +186,9 @@ def _extract_unit(
             if name.lower() in lower and name != owner:
                 checks.append(_fact("link", owner, href=name))
 
+    if "логотип" in lower:
+        checks.append(_fact("tag", owner, tag="img"))
+
     for word, style in (
         ("arial", "arial"),
         ("желт", "yellow"),
@@ -202,6 +205,116 @@ def _extract_unit(
             checks.append(_fact("text", owner, text=value))
 
     return checks
+
+
+def _text_value_check(
+    checks: list[dict[str, Any]],
+    text: str,
+    owner: str | None,
+    files: list[str],
+) -> None:
+    """One exact text value: a cell text, a caption, a colour or a style."""
+
+    text = " ".join(text.split()).strip()
+
+    if len(text) < 2 or text.lower() in NON_VALUES:
+        return
+
+    if text.lower() in {name.lower() for name in files}:
+        return  # a file name is covered by the file-exists check
+
+    lower = text.lower()
+    styles = [
+        style
+        for word, style in (
+            ("arial", "arial"),
+            ("желт", "yellow"),
+            ("жирн", "bold"),
+            ("курсив", "italic"),
+        )
+        if word in lower
+    ]
+
+    if styles:
+        for style in styles:
+            checks.append(_fact("style", owner, style=style))
+
+        return
+
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", text):
+        checks.append(_fact("raw", owner, value=lower))
+        return
+
+    if "&nbsp" in lower:
+        checks.append(_fact("raw", owner, value="&nbsp;"))
+        return
+
+    checks.append(_fact("text", owner, text=text))
+
+
+def _value_checks(
+    checks: list[dict[str, Any]],
+    value: Any,
+    owner: str | None,
+    files: list[str],
+) -> None:
+    """Checks for one exact value a plan step states (plan step 'values').
+
+    A value can be a plain text, a colour, attribute=value pairs, or a code
+    fragment copied from the methodic; tags, attributes and the text runs
+    inside it all become checks.
+    """
+
+    text = " ".join(str(value).split()).strip()
+
+    if not text:
+        return
+
+    tags = [
+        match.group(1).lower()
+        for match in ANGLE_TAG.finditer(text)
+        if match.group(1).lower() in HTML_TAGS
+    ]
+
+    if not tags and text.lower() in {name.lower() for name in files}:
+        return
+
+    # "<P><P><P>" is only spacing copied from the methodic; it says nothing
+    # about the page and would fail on a page with the same picture but
+    # other blank-line markup.
+    only_tags = re.fullmatch(r"(?:<[^<>]*>\s*)+", text) is not None
+
+    if only_tags and len(tags) >= 2 and len(set(tags)) == 1 and not re.search(
+        r"[A-Za-z]+\s*=", text
+    ):
+        return
+
+    for tag in tags:
+        checks.append(_fact("tag", owner, tag=tag))
+
+    added = bool(tags)
+
+    for match in ATTR_VALUE.finditer(text):
+        before = len(checks)
+        _add_attr(checks, match, owner)
+
+        if len(checks) > before:
+            added = True
+
+    if "&nbsp" in text.lower():
+        checks.append(_fact("raw", owner, value="&nbsp;"))
+        added = True
+
+    if tags:
+        for run in re.split(r"<[^<>]*>", text):
+            _text_value_check(checks, run, owner, files)
+
+        return
+
+    if added:
+        return
+
+    _text_value_check(checks, text, owner, files)
 
 
 def _methodic_facts(
@@ -277,6 +390,30 @@ def _is_html(name: str) -> bool:
     return Path(name).suffix.lower() in {".htm", ".html", ".xhtml"}
 
 
+def _criterion_unit(
+    text: str,
+    files: list[str],
+    html_ok: bool,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Checks for one criterion or task; its owner is the single file it names."""
+
+    lower = text.lower()
+    mentioned = sorted(
+        (name for name in files if name.lower() in lower),
+        key=lambda name: lower.find(name.lower()),
+    )
+    # The criterion or task is about the page it names first (for example
+    # "links in the menu of table_5.htm to table_1.htm ..."); other names
+    # after it are link targets.
+    owner = mentioned[0] if mentioned else None
+    checks = _extract_unit(text, owner, files, html_ok)
+
+    if len(mentioned) == 1 and "таблиц" in lower:
+        checks.append(_fact("tag", owner, tag="table"))
+
+    return checks, mentioned
+
+
 def build_facts(
     plan: dict[str, Any],
     methodic_text: str = "",
@@ -306,7 +443,9 @@ def build_facts(
     checks: list[dict[str, Any]] = []
 
     for text in criteria + tasks:
-        checks += _extract_unit(text, None, files, html_ok)
+        checks += _criterion_unit(text, files, html_ok)[0]
+
+    needs_person: list[str] = []
 
     for step in steps:
         if isinstance(step, dict):
@@ -324,6 +463,15 @@ def build_facts(
         owner = mentioned[0] if mentioned else None
         checks += _extract_unit(text, owner, files, html_ok)
 
+        if isinstance(step, dict):
+            for value in step.get("values") or []:
+                _value_checks(checks, value, owner, files)
+
+            if step.get("needs_person"):
+                needs_person.append(
+                    f"{step.get('step', '?')}. {step.get('action') or ''}".strip()
+                )
+
     checks += _methodic_facts(methodic_text, files, html_ok)
 
     plan_text = "\n".join(criteria + tasks + [str(step) for step in steps])
@@ -337,11 +485,16 @@ def build_facts(
     coverage: list[dict[str, Any]] = []
 
     for text in criteria:
-        own = _extract_unit(text, None, files, html_ok)
-        mentions_files = any(name.lower() in text.lower() for name in files)
+        lower = text.lower()
+        own, mentioned = _criterion_unit(text, files, html_ok)
         covered = bool(own) or (
-            mentions_files and re.search(r"созда|файл", text.lower()) is not None
+            bool(mentioned) and re.search(r"созда|файл", lower) is not None
         )
+
+        # A criterion about what a picture shows needs a person's eyes.
+        if re.search(r"по\s+рисун|рисун\w*\s+на|картинк", lower):
+            covered = False
+
         coverage.append({"text": text, "checked": bool(covered)})
 
     return {
@@ -350,6 +503,7 @@ def build_facts(
         "html_files": html_files,
         "checks": checks,
         "criteria": coverage,
+        "needs_person": needs_person,
     }
 
 
@@ -374,6 +528,8 @@ def _check_name(check: dict[str, Any]) -> str:
         return f"{prefix}{check['value']} present"
     if kind == "text":
         return f"{prefix}text «{check['text']}» present"
+    if kind == "raw":
+        return f"{prefix}{check['value']} present"
     if kind == "link":
         return f"{prefix}link to {check['href']} present"
 
@@ -402,6 +558,7 @@ DELIVERABLE = __DELIVERABLE__
 FILES = __FILES__
 CHECKS = __CHECKS__
 CRITERIA = __CRITERIA__
+NEEDS_PERSON = __NEEDS_PERSON__
 PLACEHOLDERS = ("TODO", "TBD", "FIXME", "XXX", "{{", "}}", "заполнить", "ЗАПОЛНИТЬ")
 VOID_TAGS = {
     "area", "base", "br", "col", "embed", "frame", "hr", "img", "input",
@@ -704,6 +861,15 @@ def evaluate(check, records):
 
         return False, "not found"
 
+    if kind == "raw":
+        want = re.sub(r"\\s+", " ", str(check["value"])).strip().lower()
+
+        for record in found:
+            if want in re.sub(r"\\s+", " ", record["raw"]).lower():
+                return True, ""
+
+        return False, str(check["value"]) + " not found"
+
     if kind == "text":
         want = re.sub(r"\\s+", " ", str(check["text"])).strip().lower()
 
@@ -788,6 +954,12 @@ def main(argv):
     if CRITERIA:
         print()
 
+    for item in NEEDS_PERSON:
+        print("NEEDS PERSON (a person must do this step): " + item)
+
+    if NEEDS_PERSON:
+        print()
+
     print(
         "TOTAL: "
         + str(passed)
@@ -817,6 +989,7 @@ def main(argv):
                         if status == "FAIL"
                     ],
                     "not_checked_items": not_checked,
+                    "needs_person_items": NEEDS_PERSON,
                     "criteria": CRITERIA,
                 },
                 ensure_ascii=False,
@@ -854,6 +1027,9 @@ def build_script(plan: dict[str, Any], job_name: str, methodic_text: str = "") -
         "__FILES__": pprint.pformat(facts["files"], width=100),
         "__CHECKS__": pprint.pformat(checks, width=100, sort_dicts=False),
         "__CRITERIA__": pprint.pformat(facts["criteria"], width=100, sort_dicts=False),
+        "__NEEDS_PERSON__": pprint.pformat(
+            facts.get("needs_person") or [], width=100
+        ),
     }
     text = SCRIPT_TEMPLATE
 
@@ -935,6 +1111,7 @@ def run_check(
             "not_checked": 0,
             "failures": [],
             "not_checked_items": [],
+            "needs_person_items": [],
             "criteria": [],
         }
 
@@ -962,6 +1139,7 @@ def run_check(
             "not_checked": 0,
             "failures": [],
             "not_checked_items": [],
+            "needs_person_items": [],
             "criteria": [],
         }
     except OSError as exc:
@@ -974,6 +1152,7 @@ def run_check(
             "not_checked": 0,
             "failures": [],
             "not_checked_items": [],
+            "needs_person_items": [],
             "criteria": [],
         }
 
@@ -985,6 +1164,7 @@ def run_check(
         "not_checked": 0,
         "failures": [],
         "not_checked_items": [],
+        "needs_person_items": [],
         "criteria": [],
     }
 
@@ -1027,6 +1207,9 @@ def run_check(
         "failures": [str(item) for item in payload.get("failures") or []],
         "not_checked_items": [
             str(item) for item in payload.get("not_checked_items") or []
+        ],
+        "needs_person_items": [
+            str(item) for item in payload.get("needs_person_items") or []
         ],
         "criteria": payload.get("criteria") or [],
     }
