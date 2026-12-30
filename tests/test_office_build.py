@@ -515,6 +515,55 @@ class XlsxBuilderTests(unittest.TestCase):
                 charts.append(type(chart).__name__)
         self.assertEqual(charts, ["BarChart", "PieChart"])
 
+    def test_rebuild_does_not_duplicate_document_content(self) -> None:
+        job = write_office_job(self.root / "rebuild", docx_plan())
+
+        office_build.build_job(job, docx_plan())
+        first = Document(str(job / "output" / DOCX_NAME))
+        office_build.build_job(job, docx_plan())
+        second = Document(str(job / "output" / DOCX_NAME))
+
+        self.assertEqual(
+            [item.text for item in second.paragraphs],
+            [item.text for item in first.paragraphs],
+        )
+        self.assertEqual(len(second.sections), len(first.sections))
+        self.assertGreater(len(first.inline_shapes), 0)
+        self.assertEqual(len(second.inline_shapes), len(first.inline_shapes))
+        self.assertEqual(len(second.tables), len(first.tables))
+        headings = [
+            item.text
+            for item in first.paragraphs
+            if item.style.name.startswith("Heading")
+        ]
+        self.assertGreater(len(headings), 0)
+        self.assertEqual(
+            len(headings),
+            len(
+                [
+                    item
+                    for item in second.paragraphs
+                    if item.style.name.startswith("Heading")
+                ]
+            ),
+        )
+
+    def test_rebuild_does_not_duplicate_workbook_sheets(self) -> None:
+        plan = xlsx_plan()
+        job = write_office_job(self.root / "rebuildx", plan)
+
+        office_build.build_job(job, plan)
+        first = load_workbook(job / "output" / XLSX_NAME)
+        first_names = first.sheetnames
+        first_charts = len(first.chartsheets)
+        office_build.build_job(job, plan)
+        second = load_workbook(job / "output" / XLSX_NAME)
+
+        self.assertEqual(second.sheetnames, first_names)
+        self.assertEqual(second.sheetnames.count("Зарплата"), 1)
+        self.assertEqual(len(second.chartsheets), first_charts)
+        self.assertGreater(first_charts, 0)
+
     def test_building_the_same_job_twice_keeps_every_sheet(self) -> None:
         job = write_office_job(self.root / "twice", xlsx_plan())
 
@@ -914,6 +963,49 @@ class OfficeCheckTests(unittest.TestCase):
         self.assertNotIn("Источник 1", script)
 
 
+def report_reply(file_name: str) -> str:
+    return json.dumps(
+        {
+            "task_intro": [
+                f"Я выполнил лабораторную работу и получил файл {file_name}."
+            ],
+            "tasks": [f"Создать файл {file_name} по заданию."],
+            "theory": [
+                "Стили и заголовки задают единое оформление всего документа сразу.",
+                "Разделы документа позволяют менять ориентацию отдельной страницы.",
+            ],
+            "work": [f"Я собрал файл {file_name} по шагам плана и проверил его."],
+            "section4_intro": [
+                "Я задал стили, заголовки, таблицу и параметры страницы."
+            ],
+            "conclusions": [
+                f"Я получил готовый файл {file_name} и проверил его."
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+
+class ReportFakeLLM:
+    """A text model fake: answers report prompts with a grounded reply."""
+
+    def __init__(self, file_name: str, replies=None) -> None:
+        self.file_name = file_name
+        self.replies = list(replies) if replies is not None else None
+        self.calls: list = []
+        self.provider = "fake"
+        self.model = "fake-text"
+
+    def generate(self, messages, **kwargs) -> str:
+        self.calls.append(messages)
+
+        if self.replies is not None:
+            index = min(len(self.calls) - 1, len(self.replies) - 1)
+            return self.replies[index]
+
+        return report_reply(self.file_name)
+
+
 class DeskRoutingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -932,14 +1024,30 @@ class DeskRoutingTests(unittest.TestCase):
         ):
             with self.subTest(builder=builder):
                 job = write_office_job(self.root / name, plan)
-                llm = FakeVisionLLM('{"action":"done","summary":"ok"}')
+                (job / "methodic.txt").write_text(
+                    "--- Страница 1 ---\nСоздайте файл работы по заданию.\n",
+                    encoding="utf-8",
+                )
+                plan = dict(plan)
+                plan["source"] = {
+                    "methodic": (
+                        "Лаб 11 Word_большие документы.pdf"
+                        if builder == "docx"
+                        else "Лаб 13 Excel.pdf"
+                    )
+                }
+                (job / "plan.json").write_text(
+                    json.dumps(plan, ensure_ascii=False), encoding="utf-8"
+                )
+                llm = ReportFakeLLM(plan["output_files"][0])
                 bridge = FakeBridge()
 
                 result = self.run_loop(job, llm, bridge)
 
                 self.assertTrue(result["ok"], result.get("error"))
                 self.assertEqual(result["status"], "done")
-                self.assertEqual(len(llm.calls), 0)
+                # One model call only: the report text. No screen model calls.
+                self.assertEqual(len(llm.calls), 1)
                 self.assertEqual(bridge.started, 0)
                 self.assertEqual(len(bridge.acts), 0)
                 self.assertEqual(result["build"]["route"], "python_builder")
@@ -949,19 +1057,53 @@ class DeskRoutingTests(unittest.TestCase):
                 self.assertEqual(
                     result["history"][0]["route"], "python_builder"
                 )
-                self.assertEqual(result["history"][-1]["action"]["action"], "check")
+                actions = [item["action"]["action"] for item in result["history"]]
+                self.assertEqual(actions[-2:], ["check", "report"])
                 self.assertEqual(result["check"]["rounds"][0]["status"], "pass")
                 self.assertEqual(result["check"]["final"]["status"], "done")
+                self.assertEqual(result["report"]["status"], "done")
+                self.assertIn("рисунки в отчёт не включены", result["report"]["figures_note"])
+                self.assertTrue((job / "output" / "report.docx").is_file())
+                self.assertTrue((job / "report-source.json").is_file())
 
                 report = json.loads(
                     (job / "report.json").read_text(encoding="utf-8")
                 )
                 self.assertEqual(report["build"]["route"], "python_builder")
+                self.assertEqual(report["report"]["status"], "done")
+                self.assertEqual(report["report"]["failures"], [])
                 self.assertIn("Фамилия студента", report["needs_fill"])
                 self.assertIn("№ группы", report["needs_fill"])
                 log = (job / "run.log").read_text(encoding="utf-8")
                 self.assertIn("Build: route=python_builder", log)
                 self.assertIn("NEEDS FILL: Фамилия студента", log)
+                self.assertIn("Report: status=done", log)
+                self.assertIn("Report figures: omitted", log)
+
+    def test_report_failure_ends_with_report_failed(self) -> None:
+        job = write_office_job(self.root / "reportfail", docx_plan())
+        (job / "methodic.txt").write_text(
+            "--- Страница 1 ---\nСоздайте файл работы по заданию.\n", encoding="utf-8"
+        )
+        llm = ReportFakeLLM(DOCX_NAME, replies=["не JSON", "снова не JSON"])
+        bridge = FakeBridge()
+
+        result = self.run_loop(job, llm, bridge)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "report_failed")
+        self.assertIn("The report failed", result["error"])
+        self.assertIn("not valid JSON", result["error"])
+        self.assertEqual(result["check"]["rounds"][0]["status"], "pass")
+        self.assertEqual(result["report"]["status"], "report_failed")
+        self.assertEqual(len(llm.calls), 2)
+        self.assertFalse((job / "output" / "report.docx").exists())
+        self.assertTrue((job / "output" / DOCX_NAME).is_file())
+        report = json.loads((job / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "report_failed")
+        log = (job / "run.log").read_text(encoding="utf-8")
+        self.assertIn("Report: status=report_failed", log)
+        self.assertIn("Report error:", log)
 
     def test_build_failure_is_reported_not_silent(self) -> None:
         job = write_job(self.root / "buildfail", docx_plan())

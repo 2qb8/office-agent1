@@ -42,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
-from agent import auto_check, cost, office_build, router
+from agent import auto_check, cost, office_build, report_source, router
 from agent.deskdive import (
     REFRESH_REFUSALS,
     DeskDiveBridge,
@@ -944,6 +944,7 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             "review_waits": payload.get("review_waits") or [],
             "check": payload.get("check"),
             "build": payload.get("build"),
+            "report": payload.get("report"),
             "needs_fill": (payload.get("build") or {}).get("needs_fill") or [],
         }
     )
@@ -1092,6 +1093,28 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
 
         for item in build_info.get("needs_fill") or []:
             lines.append(f"NEEDS FILL: {item}")
+
+    report_info = payload.get("report")
+
+    if isinstance(report_info, dict):
+        lines.append(
+            f"Report: status={report_info.get('status')} "
+            f"path={report_info.get('path') or '-'} "
+            f"provider={report_info.get('provider') or '-'} "
+            f"passed={report_info.get('passed')} total={report_info.get('total')} "
+            f"failed={report_info.get('failed')}"
+        )
+
+        if report_info.get("figures_note"):
+            lines.append(
+                f"Report figures: omitted - {report_info['figures_note']}"
+            )
+
+        if report_info.get("error"):
+            lines.append(f"Report error: {str(report_info.get('error'))[:300]}")
+
+        for failure in (report_info.get("failures") or [])[:5]:
+            lines.append(f"Report check failure: {str(failure)[:240]}")
 
     for item in payload.get("history") or []:
         action = item.get("action") or {}
@@ -1326,8 +1349,13 @@ def _run_build_phase(
 def _finish_office_job(
     job_path: Path,
     payload: dict[str, Any],
+    llm: Any = None,
 ) -> dict[str, Any]:
-    """Run the generated check after the Python build; no screen work left."""
+    """Run the generated check after the Python build; no screen work left.
+
+    A passed check is followed by the AI report text, report.docx and the
+    report check; a report problem ends as status report_failed.
+    """
 
     verdict = _run_check_round(job_path, 1, 0)
     check_rounds = [verdict] if verdict is not None else []
@@ -1406,6 +1434,53 @@ def _finish_office_job(
 
     payload["steps"] = 0
 
+    # A passed lab ends with the report: AI text, report.docx, report check.
+    if payload["status"] == "done":
+        try:
+            _write_task_report(job_path, payload)
+        except OSError:
+            pass
+
+        try:
+            info = report_source.finish_report(job_path, llm=llm)
+        except Exception as exc:
+            info = {
+                "status": "report_failed",
+                "error": str(exc)[:600],
+                "failures": [],
+            }
+
+        payload["report"] = info
+        report_ok = info.get("status") == "done"
+
+        if report_ok:
+            payload["summary"] = (
+                "Files built by the Python builder; the check passed; "
+                "report.docx built and checked."
+            )
+        else:
+            payload["status"] = "report_failed"
+            payload["ok"] = False
+            payload["error"] = "The report failed: " + str(
+                info.get("error") or "unknown error"
+            )[:300]
+
+        payload["history"].append(
+            {
+                "step": 0,
+                "action": {"action": "report", "route": "report_ai"},
+                "ok": report_ok,
+                "status": info.get("status"),
+                "route": "report_ai",
+                "path": info.get("path") or "",
+                **(
+                    {"error": info.get("error")}
+                    if info.get("error")
+                    else {}
+                ),
+            }
+        )
+
     try:
         _write_task_report(job_path, payload)
     except OSError as exc:
@@ -1438,6 +1513,10 @@ def run_desk_task(
     for name in ("inputs", "output", "evidence"):
         (job_path / name).mkdir(parents=True, exist_ok=True)
 
+    # The real run start, so the report states the real duration.
+    (job_path / "start_epoch.txt").write_text(
+        str(int(time.time())), encoding="utf-8"
+    )
     goal_text = " ".join(str(goal or "").split())
     limit = max(1, int(max_steps))
     tracker = cost.CostTracker()
@@ -1482,7 +1561,7 @@ def run_desk_task(
         ]
 
         if not remaining:
-            return _finish_office_job(job_path, payload)
+            return _finish_office_job(job_path, payload, llm=llm)
 
     chosen_route = None
     client = llm

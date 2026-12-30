@@ -1725,6 +1725,17 @@ def build_job(
     needs_fill: list[str] = []
     built_files: list[str] = []
 
+    # A build starts from a clean file: a rebuild must not append the same
+    # paragraphs, sheets or pictures to an old output again.
+    for name in files:
+        if not is_office(name):
+            continue
+
+        old = (output / Path(str(name)).name).resolve()
+
+        if old.parent == output.resolve() and old.is_file():
+            old.unlink()
+
     for step in plan.get("steps") or []:
         if not isinstance(step, dict):
             continue

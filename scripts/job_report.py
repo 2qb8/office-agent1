@@ -78,12 +78,44 @@ def parse_check(path: Path) -> dict[str, Any]:
     }
 
 
+def check_from_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Check totals from report.json when check_result.txt is absent."""
+
+    check = report.get("check") or {}
+    rounds = check.get("rounds") or []
+    last = rounds[-1] if rounds else {}
+    passed = int(last.get("passed") or 0)
+    total = int(last.get("total") or 0)
+    failed = int(last.get("failed") or 0)
+    files: dict[str, dict[str, int]] = {}
+
+    for name in (report.get("build") or {}).get("files") or []:
+        files[str(name)] = {"pass": passed, "fail": failed}
+
+    return {
+        "passed": passed,
+        "total": total,
+        "failed": failed,
+        "files": files,
+    }
+
+
 def job_facts(job: Path) -> dict[str, Any]:
     """Real facts of the run, used in the report prose."""
 
     report = json.loads((job / "report.json").read_text(encoding="utf-8"))
     cost = report.get("model_cost") or {}
-    check = parse_check(job / "check_result.txt")
+
+    if (job / "check_result.txt").is_file():
+        check = parse_check(job / "check_result.txt")
+    else:
+        check = check_from_report(report)
+
+        if not check["total"]:
+            raise ValueError(
+                "no check result in report.json or check_result.txt"
+            )
+
     wall_seconds = None
 
     if (job / "start_epoch.txt").is_file():
@@ -291,13 +323,21 @@ def build_spec(job: Path, config: dict[str, Any], facts: dict[str, Any]) -> dict
         {"heading": SECTIONS[1], "blocks": paragraphs(config.get("theory", []))}
     )
 
+    office_mode = config.get("section4_kind") == "files"
     work_blocks = paragraphs(config.get("work", []))
     work_blocks += figure_blocks(job, output, config.get("run_figures", []))
 
     if config.get("include_results_table", True):
         rows = []
+        entries = list(config.get("listings", []))
 
-        for entry in config.get("listings", []):
+        if office_mode:
+            entries = [
+                {"path": "output/" + str(item["file"])}
+                for item in config.get("file_structure", [])
+            ]
+
+        for entry in entries:
             name = Path(entry["path"]).name
             size = (output / name).stat().st_size
             counts = check["files"].get(name, {})
@@ -308,7 +348,8 @@ def build_spec(job: Path, config: dict[str, Any], facts: dict[str, Any]) -> dict
         work_blocks.append(
             {
                 "type": "table",
-                "headers": ["Файл", "Размер, байт", "Проверки check_lab7.py"],
+                "headers": config.get("results_headers")
+                or ["Файл", "Размер, байт", "Проверки check_lab7.py"],
                 "rows": rows,
                 "caption": config.get(
                     "results_caption", "Результаты проверки файлов"
@@ -321,28 +362,50 @@ def build_spec(job: Path, config: dict[str, Any], facts: dict[str, Any]) -> dict
     sections.append({"heading": SECTIONS[2], "blocks": work_blocks})
 
     code_blocks = paragraphs(config.get("code_intro", []))
+    section4_heading = config.get("section4_heading") or SECTIONS[3]
 
-    for entry in config.get("listings", []):
-        path = inside_job(job, entry.get("path"), "listing")
+    if office_mode:
+        structure_rows = [
+            [
+                str(item.get("file")),
+                str(item.get("contents")),
+                str(item.get("size", "")),
+            ]
+            for item in config.get("file_structure") or []
+        ]
 
-        if not path.is_file():
-            raise ValueError(f"listing not found: {entry['path']}")
+        if structure_rows:
+            code_blocks.append(
+                {
+                    "type": "table",
+                    "headers": ["Файл", "Что содержит", "Размер, байт"],
+                    "rows": structure_rows,
+                    "caption": config.get("structure_caption", "Структура файла"),
+                    "bold_header": True,
+                }
+            )
+    else:
+        for entry in config.get("listings", []):
+            path = inside_job(job, entry.get("path"), "listing")
 
-        if entry.get("note"):
-            code_blocks.append({"type": "paragraph", "text": entry["note"]})
+            if not path.is_file():
+                raise ValueError(f"listing not found: {entry['path']}")
 
-        source = path.read_text(encoding="utf-8-sig")
-        lines = wrap_markup(source)
-        code_blocks.append(
-            {
-                "type": "code",
-                "path": str(path),
-                "lines": lines,
-                "caption": entry["caption"],
-            }
-        )
+            if entry.get("note"):
+                code_blocks.append({"type": "paragraph", "text": entry["note"]})
 
-    sections.append({"heading": SECTIONS[3], "blocks": code_blocks})
+            source = path.read_text(encoding="utf-8-sig")
+            lines = wrap_markup(source)
+            code_blocks.append(
+                {
+                    "type": "code",
+                    "path": str(path),
+                    "lines": lines,
+                    "caption": entry["caption"],
+                }
+            )
+
+    sections.append({"heading": section4_heading, "blocks": code_blocks})
     sections.append(
         {"heading": SECTIONS[4], "blocks": paragraphs(config.get("conclusions", []))}
     )
@@ -408,9 +471,17 @@ def check_report(spec: dict[str, Any], output_path: Path) -> list[str]:
         details = checked.data.get("failures") or [checked.error or "spec check failed"]
         failures += [f"spec: {item}" for item in details]
 
+    section4 = next(
+        (
+            str(section["heading"])
+            for section in spec.get("sections", [])
+            if str(section.get("heading") or "").startswith("4.")
+        ),
+        SECTIONS[3],
+    )
     recipe = SimpleNamespace(
         checks=["required_sections", "caption_numbering", "metadata", "layout"],
-        required_sections=SECTIONS,
+        required_sections=SECTIONS[:3] + [section4] + SECTIONS[4:],
     )
     engine = report_engine.check_document(
         recipe, spec, output_path, inner_spec=spec
