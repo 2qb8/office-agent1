@@ -400,6 +400,26 @@ class DocxBuilderTests(unittest.TestCase):
         doc = Document(str(job / "output" / DOCX_NAME))
         self.assertEqual(len(doc.inline_shapes), 1)
 
+    def test_plain_title_page_step_without_file_name_is_built(self) -> None:
+        job = write_job(self.root / "titlepage", docx_plan())
+        plan = docx_plan(values=["заголовок 1: Введение"])
+        plan["steps"] = [
+            plan["steps"][0],
+            {
+                "step": 2,
+                "action": "Оформление титульного листа",
+                "details": "Текст по образцу со страницы 4.",
+                "values": ["МИНИСТЕРСТВО НАУКИ", "Барнаул 2022"],
+                "needs_person": False,
+            },
+        ]
+
+        result = office_build.build_job(job, plan)
+
+        self.assertEqual([entry["status"] for entry in result["steps"]], ["built", "built"])
+        doc = Document(str(job / "output" / DOCX_NAME))
+        self.assertIn("Барнаул 2022", [paragraph.text for paragraph in doc.paragraphs])
+
     def test_needs_person_step_is_skipped_and_reported(self) -> None:
         plan = docx_plan(values=["заголовок 1: Введение"])
         plan["steps"].append(
@@ -831,6 +851,47 @@ class OfficeCheckTests(unittest.TestCase):
             any("B3" in item and "Антонов" in item for item in result["failures"]),
             result["failures"],
         )
+
+    def test_literature_criterion_is_not_covered_by_a_person_step(self) -> None:
+        plan = docx_plan(values=["заголовок 1: Введение", "абзац: Текст введения."])
+        plan["check_criteria"] = [
+            "Документ должен содержать введение и список литературы",
+            "Список литературы содержит не менее пяти источников",
+        ]
+        plan["steps"].append(
+            {
+                "step": 2,
+                "action": f"Формирование списка литературы в {DOCX_NAME}",
+                "details": "Методичка не даёт реальных источников.",
+                "values": [
+                    "заполнить: список литературы (5 источников)",
+                ],
+                "needs_person": True,
+            }
+        )
+        _, result = self.build_and_check("nosource", plan)
+
+        self.assertEqual(result["status"], "pass", result["failures"])
+        self.assertGreaterEqual(result["not_checked"], 1)
+        self.assertTrue(
+            any("литературы" in item for item in result["not_checked_items"]),
+            result["not_checked_items"],
+        )
+
+    def test_real_source_directive_covers_the_literature_criterion(self) -> None:
+        plan = docx_plan(
+            values=[
+                "заголовок 1: Введение",
+                "заголовок 1: Литература",
+                "источник: Иванов И.И. Большие документы. 2020",
+            ]
+        )
+        plan["check_criteria"] = ["Список литературы содержит не менее пяти источников"]
+        _, result = self.build_and_check("source", plan)
+
+        self.assertEqual(result["status"], "pass", result["failures"])
+        self.assertEqual(result["not_checked"], 0)
+        self.assertTrue(result["criteria"][0]["checked"])
 
     def test_needs_person_step_values_are_not_demanded_by_the_check(self) -> None:
         plan = docx_plan(values=["заголовок 1: Введение"])

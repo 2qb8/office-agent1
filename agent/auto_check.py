@@ -101,7 +101,8 @@ OFFICE_CRITERION_KINDS = (
     ("ориентац", "doc_orientation"),
     ("альбомн", "doc_orientation"),
     ("многоуровнев", "doc_list"),
-    ("список", "doc_list"),
+    ("маркированн", "doc_list"),
+    ("нумерованн", "doc_list"),
     ("рисун", "doc_image"),
     ("изображен", "doc_image"),
     ("таблиц", "doc_table"),
@@ -122,8 +123,8 @@ OFFICE_CRITERION_KINDS = (
     ("раздел", "doc_text"),
     ("введен", "doc_text"),
     ("заключен", "doc_text"),
-    ("литератур", "doc_text"),
-    ("источник", "doc_text"),
+    ("литератур", "doc_source"),
+    ("источник", "doc_source"),
 )
 
 
@@ -386,8 +387,10 @@ def _docx_checks(file: str, parsed: dict[str, Any]) -> list[dict[str, Any]]:
 
     if op == "heading":
         checks.append(_fact("doc_heading", file, level=parsed["level"], text=parsed["text"]))
-    elif op in {"title_line", "paragraph", "bold", "italic", "bold_italic", "caption", "source"}:
+    elif op in {"title_line", "paragraph", "bold", "italic", "bold_italic", "caption"}:
         checks.append(_fact("doc_text", file, text=parsed["text"]))
+    elif op == "source":
+        checks.append(_fact("doc_source", file, text=parsed["text"]))
     elif op == "table":
         rows = parsed["rows"]
         columns = max(len(row) for row in rows)
@@ -842,6 +845,8 @@ def _check_name(check: dict[str, Any]) -> str:
 
     if kind == "doc_text":
         return f"{prefix}text «{check['text']}» present"
+    if kind == "doc_source":
+        return f"{prefix}source «{check['text']}» present"
     if kind == "doc_heading":
         return f"{prefix}heading {check['level']} «{check['text']}» present"
     if kind == "doc_font":
@@ -1435,14 +1440,14 @@ def evaluate_office(check, records):
         if not docs:
             return False, "not a Word document"
 
-        if kind == "doc_text":
+        if kind in ("doc_text", "doc_source"):
             want = _norm(check["text"])
 
             for doc in docs:
                 if want in doc["text"]:
                     return True, ""
 
-            return False, "text not found"
+            return False, "source not found" if kind == "doc_source" else "text not found"
 
         if kind == "doc_heading":
             want = _norm(check["text"])

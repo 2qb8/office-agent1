@@ -759,10 +759,9 @@ def step_target(
     if len(office) == 1 and deliverable in {"docx_report", "xlsx_workbook"}:
         values = [str(value) for value in step.get("values") or []]
 
-        if has_directive(values, office[0]):
-            return office[0]
-
-        if step.get("needs_person"):
+        # A Word step can hold plain text lines without a directive (for
+        # example the title page), so any value makes it a step of the file.
+        if values or step.get("needs_person"):
             return office[0]
 
     return None
