@@ -8,6 +8,11 @@ the listing files. The run facts (steps, model calls, wall time) come from
 ``report.json`` and ``start_epoch.txt``; the check result comes from
 ``check_result.txt``; file sizes and listings come from ``output/``.
 
+A figure marked ``"crop": true`` is cropped to its non-white content before it
+goes into the report: the builder writes the cropped copy to
+``output/figures/<name>.png`` and embeds that copy. The source render stays
+untouched.
+
 It writes ``report-spec.json``, builds ``report.docx`` with the report preset
 through ``agent.report_engine``, then checks the DOCX: the spec match, the
 sections in order, caption numbering, metadata, layout, the embedded figures
@@ -30,8 +35,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from docx import Document  # noqa: E402
+from PIL import Image, ImageChops  # noqa: E402
 
-from agent import report_engine  # noqa: E402
+from agent import docbuild, report_engine  # noqa: E402
 from tools.report import PLACEHOLDERS, ReportTool  # noqa: E402
 
 SECTIONS = [
@@ -41,6 +47,9 @@ SECTIONS = [
     "4. Код и пояснения",
     "5. Выводы",
 ]
+
+FIGURE_PAD = 14
+WHITE_THRESHOLD = 12
 
 
 def parse_check(path: Path) -> dict[str, Any]:
@@ -112,7 +121,10 @@ def fill(value: Any, facts: dict[str, Any]) -> Any:
 
     if isinstance(value, str):
         for key in ("steps", "screenshots", "calls", "model_text", "wall", "check_total"):
-            value = value.replace("{" + key + "}", str(facts.get(key, "")))
+            replacement = facts.get(key)
+            value = value.replace(
+                "{" + key + "}", "" if replacement is None else str(replacement)
+            )
         return value
     if isinstance(value, list):
         return [fill(item, facts) for item in value]
@@ -146,21 +158,108 @@ def wrap_markup(text: str, width: int = 100) -> list[str]:
     return lines
 
 
-def figure_blocks(job: Path, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Image blocks with absolute paths; fail if a picture is missing."""
+def content_box(
+    image: Image.Image,
+    pad: int = FIGURE_PAD,
+    threshold: int = WHITE_THRESHOLD,
+) -> tuple[int, int, int, int]:
+    """Box around the non-white pixels, grown by pad and clipped to the image.
+
+    A pixel counts as content when one of its colour channels differs from
+    white by more than the threshold. This catches pale cell backgrounds
+    that a brightness-only test would miss.
+    """
+
+    white = Image.new("RGB", image.size, (255, 255, 255))
+    red, green, blue = ImageChops.difference(image, white).split()
+    peak = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    mask = peak.point(lambda value: 255 if value > threshold else 0)
+    box = mask.getbbox()
+
+    if box is None:
+        raise ValueError("figure is blank: no content on the white background")
+
+    left, top, right, bottom = box
+    return (
+        max(0, left - pad),
+        max(0, top - pad),
+        min(image.width, right + pad),
+        min(image.height, bottom + pad),
+    )
+
+
+def crop_figure(source: Path, target: Path, pad: int = FIGURE_PAD) -> dict[str, int]:
+    """Crop white margins around the content of a PNG; write the copy to target."""
+
+    with Image.open(source) as opened:
+        if opened.format != "PNG":
+            raise ValueError(f"crop supports PNG figures only: {source.name}")
+
+        if "A" in opened.getbands() or "transparency" in opened.info:
+            rgba = opened.convert("RGBA")
+            flat = Image.new("RGB", rgba.size, (255, 255, 255))
+            flat.paste(rgba, mask=rgba.split()[-1])
+            image = flat
+        else:
+            image = opened.convert("RGB")
+
+    cropped = image.crop(content_box(image, pad))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cropped.save(target, format="PNG", optimize=True)
+
+    return {
+        "source_width": image.width,
+        "source_height": image.height,
+        "width": cropped.width,
+        "height": cropped.height,
+    }
+
+
+def inside_job(job: Path, raw: Any, label: str) -> Path:
+    """Resolve a config path inside the job folder; reject anything outside."""
+
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{label} path is missing")
+
+    path = (job / raw).resolve()
+
+    try:
+        path.relative_to(job)
+    except ValueError:
+        raise ValueError(f"{label} path must stay inside the job folder: {raw}") from None
+
+    return path
+
+
+def figure_blocks(
+    job: Path,
+    output: Path,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Image blocks with absolute paths; fail if a picture is missing or blank."""
 
     blocks: list[dict[str, Any]] = []
 
     for item in items:
-        path = (job / item["path"]).resolve()
+        caption = item.get("caption")
+
+        if not isinstance(caption, str) or not caption.strip():
+            raise ValueError(f"figure has no caption: {item.get('path', '?')}")
+
+        path = inside_job(job, item.get("path"), "figure")
 
         if not path.is_file():
             raise ValueError(f"figure not found: {item['path']}")
 
+        if item.get("crop"):
+            pad = int(item.get("crop_pad", FIGURE_PAD))
+            path = output / "figures" / path.name
+            crop_figure(job / item["path"], path, pad)
+
         block: dict[str, Any] = {
             "type": "image",
             "path": str(path),
-            "caption": item["caption"],
+            "caption": caption,
         }
 
         if item.get("width_cm") is not None:
@@ -193,7 +292,7 @@ def build_spec(job: Path, config: dict[str, Any], facts: dict[str, Any]) -> dict
     )
 
     work_blocks = paragraphs(config.get("work", []))
-    work_blocks += figure_blocks(job, config.get("run_figures", []))
+    work_blocks += figure_blocks(job, output, config.get("run_figures", []))
 
     if config.get("include_results_table", True):
         rows = []
@@ -218,13 +317,13 @@ def build_spec(job: Path, config: dict[str, Any], facts: dict[str, Any]) -> dict
             }
         )
 
-    work_blocks += figure_blocks(job, config.get("result_figures", []))
+    work_blocks += figure_blocks(job, output, config.get("result_figures", []))
     sections.append({"heading": SECTIONS[2], "blocks": work_blocks})
 
     code_blocks = paragraphs(config.get("code_intro", []))
 
     for entry in config.get("listings", []):
-        path = (job / entry["path"]).resolve()
+        path = inside_job(job, entry.get("path"), "listing")
 
         if not path.is_file():
             raise ValueError(f"listing not found: {entry['path']}")
@@ -248,18 +347,58 @@ def build_spec(job: Path, config: dict[str, Any], facts: dict[str, Any]) -> dict
         {"heading": SECTIONS[4], "blocks": paragraphs(config.get("conclusions", []))}
     )
 
-    return {
+    spec = {
         "title": config["title"],
         "setup": {"preset": "report"},
         "sections": fill(sections, facts),
     }
 
+    leftover = sorted(
+        {
+            match
+            for text in spec_texts(spec)
+            for match in re.findall(r"\{[A-Za-z_][A-Za-z0-9_]*\}", text)
+        }
+    )
 
-def check_report(
-    job: Path,
-    spec: dict[str, Any],
-    output_path: Path,
-) -> list[str]:
+    if leftover:
+        raise ValueError(
+            "unknown placeholders in the report text: " + ", ".join(leftover)
+        )
+
+    return spec
+
+
+def spec_texts(spec: dict[str, Any]):
+    """Prose strings of a spec: title, labels, captions and cell texts.
+
+    Source code blocks are skipped: braces in HTML or CSS are not placeholders.
+    """
+
+    yield from (str(line) for line in spec.get("title", []))
+
+    for section in spec.get("sections", []):
+        if section.get("heading"):
+            yield str(section["heading"])
+
+        for block in section.get("blocks", []):
+            if block.get("type") == "code":
+                continue
+
+            for key in ("text", "caption", "headers", "rows", "items"):
+                value = block.get(key)
+
+                if isinstance(value, str):
+                    yield value
+                elif isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, list):
+                            yield from (str(cell) for cell in item)
+                        else:
+                            yield str(item)
+
+
+def check_report(spec: dict[str, Any], output_path: Path) -> list[str]:
     """Check the DOCX against the spec, the layout and the job files."""
 
     failures: list[str] = []
@@ -293,15 +432,23 @@ def check_report(
         for paragraph in document.paragraphs
         if paragraph.text.strip().startswith("Рисунок ")
     ]
+    expected_captions = [
+        docbuild.caption_line("figure", number, image["caption"])
+        for number, image in enumerate(images, start=1)
+    ]
 
     if len(figure_captions) != len(images):
         failures.append(
             f"figure captions: {len(figure_captions)}, expected {len(images)}"
         )
-
-    for image in images:
-        if image["caption"] not in " ".join(figure_captions):
-            failures.append(f"figure caption not found: {image['caption']}")
+    elif figure_captions != expected_captions:
+        for number, (actual, expected) in enumerate(
+            zip(figure_captions, expected_captions), start=1
+        ):
+            if actual != expected:
+                failures.append(
+                    f"figure caption {number} is '{actual}', expected '{expected}'"
+                )
 
     for listing in listings:
         source = Path(listing["path"]).read_text(encoding="utf-8-sig").strip()
@@ -351,8 +498,12 @@ def main() -> int:
         print(f"Report config not found: {config_path}", file=sys.stderr)
         return 2
 
-    config = json.loads(config_path.read_text(encoding="utf-8"))
-    facts = job_facts(job)
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        facts = job_facts(job)
+    except (OSError, ValueError) as exc:
+        print(f"Cannot read the job files: {exc}", file=sys.stderr)
+        return 2
 
     if facts["check"]["failed"] and not arguments.allow_failed_check:
         print(
@@ -369,14 +520,23 @@ def main() -> int:
         else job / config.get("output", "output/report.docx")
     )
 
-    spec = build_spec(job, config, facts)
+    try:
+        spec = build_spec(job, config, facts)
+    except (OSError, ValueError) as exc:
+        print(f"Cannot build the report spec: {exc}", file=sys.stderr)
+        return 2
+
     spec_path = job / "report-spec.json"
     spec_path.write_text(
         json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    built = report_engine.build_report_docx(spec, output_path)
-    failures = check_report(job, spec, output_path)
+    try:
+        built = report_engine.build_report_docx(spec, output_path)
+        failures = check_report(spec, output_path)
+    except (OSError, ValueError) as exc:
+        print(f"Cannot build the report: {exc}", file=sys.stderr)
+        return 1
 
     print(
         f"Built {output_path}: {built['sections']} section(s), "
