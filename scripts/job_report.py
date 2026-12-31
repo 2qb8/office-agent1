@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
 from docx import Document  # noqa: E402
 from PIL import Image, ImageChops  # noqa: E402
 
-from agent import docbuild, office_build, report_engine  # noqa: E402
+from agent import docbuild, office_build, report_engine, report_source  # noqa: E402
 from tools.report import PLACEHOLDERS, ReportTool  # noqa: E402
 
 SECTIONS = [
@@ -461,6 +461,68 @@ def spec_texts(spec: dict[str, Any]):
                             yield str(item)
 
 
+STRUCTURE_COUNTS = (
+    ("columns", "колонок в разделе"),
+    ("text_boxes", "текстовых полей"),
+    ("wordart", "объектов WordArt"),
+    ("shapes", "фигур и графических объектов"),
+    ("formulas", "формул"),
+    ("tables", "таблиц"),
+)
+
+
+def spec_features(spec: dict[str, Any]) -> dict[str, int]:
+    """Feature counts from the structure table of a report spec."""
+
+    features: dict[str, int] = {}
+
+    for section in spec.get("sections", []):
+        for block in section.get("blocks", []):
+            if block.get("type") != "table":
+                continue
+
+            for row in block.get("rows", []):
+                for cell in row:
+                    text = str(cell)
+
+                    for key, label in STRUCTURE_COUNTS:
+                        for match in re.finditer(label + r":\s*(\d+)", text):
+                            value = int(match.group(1))
+
+                            if key == "columns":
+                                features[key] = max(
+                                    int(features.get(key) or 0), value
+                                )
+                            else:
+                                features[key] = (
+                                    int(features.get(key) or 0) + value
+                                )
+
+    return features
+
+
+def spec_claim_text(spec: dict[str, Any]) -> str:
+    """Report prose that makes claims: no theory, no task list, no tables."""
+
+    parts: list[str] = []
+
+    for section in spec.get("sections", []):
+        heading = str(section.get("heading") or "")
+
+        if heading.startswith("2."):
+            continue
+
+        for block in section.get("blocks", []):
+            kind = block.get("type")
+
+            if kind == "paragraph":
+                parts.append(str(block.get("text") or ""))
+            elif kind == "bullet_list" and not heading.startswith("1."):
+                parts.extend(str(item) for item in block.get("items") or [])
+
+    return "\n".join(parts)
+
+
 def check_report(spec: dict[str, Any], output_path: Path) -> list[str]:
     """Check the DOCX against the spec, the layout and the job files."""
 
@@ -551,6 +613,15 @@ def check_report(spec: dict[str, Any], output_path: Path) -> list[str]:
             "personal placeholder left in the report text: "
             + ", ".join(blank_names)
         )
+
+    # The report text must not claim a feature (two columns, WordArt, text
+    # boxes, shapes, formulas) that the real file structure does not show.
+    features = spec_features(spec)
+
+    for problem in report_source.claim_problems(
+        spec_claim_text(spec), features
+    ):
+        failures.append("claim: " + problem)
 
     return failures
 

@@ -89,6 +89,9 @@ REFRESH_REFUSALS = {
     # text field. A new observation after a short wait gives DeskDive a
     # fresh check; protected fields still refuse with "protected_entry".
     "entry_evidence_required",
+    # A new Word window is still starting: the first input is refused before
+    # it is sent. A short wait and a fresh observation let the loop continue.
+    "input_unavailable",
 }
 
 

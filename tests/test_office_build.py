@@ -1047,6 +1047,153 @@ class ReportFakeLLM:
         return report_reply(self.file_name)
 
 
+class StepRoutingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def step(self, action: str, details: str, needs_person: bool = False) -> dict:
+        return {
+            "step": 2,
+            "action": action,
+            "details": details,
+            "values": ["абзац: Текст"],
+            "needs_person": needs_person,
+        }
+
+    def test_word_drawing_step_goes_to_deskdive(self) -> None:
+        # The lab 12 step 2 kept as needs_person before: now DeskDive.
+        plan = docx_plan()
+        step = self.step(
+            "Выполнение задания 1",
+            "Применить двухколоночный набор, заливку, объект Word Art, "
+            "надписи, рисованные объекты (овал), группировку и обтекание «вокруг рамки».",
+        )
+        decision = office_build.route_step(step, plan["output_files"], "docx_report")
+
+        self.assertEqual(decision["route"], "deskdive")
+        self.assertIn("WordArt", decision["features"])
+        self.assertIn("две колонки", decision["features"])
+        self.assertIn("нужны средства Word", decision["reason"])
+        self.assertIn("WordArt", decision["reason"])
+
+    def test_planner_needs_person_drawing_step_is_routed_to_deskdive(self) -> None:
+        files = [DOCX_NAME]
+
+        for details in (
+            "Начертить схемы из рисунков 2 и 3 инструментами рисования Word.",
+            "Нарисовать блок-схему основных составляющих ПК.",
+            "Записать две формулы с помощью редактора формул.",
+        ):
+            with self.subTest(details=details):
+                step = self.step("Выполнение задания", details, needs_person=True)
+                decision = office_build.route_step(step, files, "docx_report")
+                self.assertEqual(decision["route"], "deskdive")
+
+    def test_literature_step_stays_with_a_person(self) -> None:
+        plan = docx_plan()
+        step = self.step(
+            f"Добавить список литературы в {DOCX_NAME}",
+            "Выбрать реальные источники по теме работы.",
+            needs_person=True,
+        )
+        decision = office_build.route_step(step, plan["output_files"], "docx_report")
+
+        self.assertEqual(decision["route"], "person")
+        self.assertIn("источник", decision["reason"])
+        self.assertIn("решает человек", decision["reason"])
+
+    def test_topic_words_do_not_route_a_plain_builder_step(self) -> None:
+        plan = docx_plan()
+        step = self.step(
+            "Подготовка рабочего окружения",
+            "Создать рабочий документ Word по теме графических объектов и формул.",
+        )
+        decision = office_build.route_step(step, plan["output_files"], "docx_report")
+
+        self.assertEqual(decision["route"], "python_builder")
+
+    def test_excel_formula_step_stays_with_the_builder(self) -> None:
+        plan = xlsx_plan()
+        step = self.step(
+            "Ввод формул",
+            "Ввести формулы и построить диаграммы в Excel.",
+        )
+        decision = office_build.route_step(
+            step, plan["output_files"], "xlsx_workbook"
+        )
+
+        self.assertEqual(decision["route"], "python_builder")
+
+    def test_build_job_marks_deskdive_and_person_steps_with_plain_reasons(self) -> None:
+        plan = docx_plan(values=["заголовок 1: Введение"])
+        plan["steps"].append(
+            {
+                "step": 2,
+                "action": "Выполнение задания 1",
+                "details": "Вставить объект WordArt и фигуры, две колонки.",
+                "values": ["Задание 1"],
+                "needs_person": False,
+            }
+        )
+        plan["steps"].append(
+            {
+                "step": 3,
+                "action": f"Добавить список литературы в {DOCX_NAME}",
+                "details": "Выбрать реальные источники.",
+                "values": [],
+                "needs_person": True,
+            }
+        )
+        job = write_job(self.root / "routes", plan)
+
+        result = office_build.build_job(job, plan)
+        by_step = {entry["step"]: entry for entry in result["steps"]}
+
+        self.assertEqual(by_step[1]["status"], "built")
+        self.assertEqual(by_step[2]["status"], "deskdive")
+        self.assertEqual(by_step[2]["route"], "deskdive")
+        self.assertEqual(by_step[2]["reason"], "real_app_tools")
+        self.assertIn("WordArt", by_step[2]["why"])
+        self.assertIsNone(by_step[2].get("applied"))
+        self.assertEqual(by_step[3]["status"], "skipped")
+        self.assertEqual(by_step[3]["reason"], "needs_person")
+        self.assertIn("человек", by_step[3]["why"])
+        self.assertEqual(result["deskdive_steps"], [2])
+        self.assertIn("2", result["deskdive_reasons"])
+        self.assertIn("3", result["person_reasons"])
+        self.assertEqual(result["built_steps"], [1])
+        # The routed step was not typed by the builder into the file.
+        doc = Document(str(job / "output" / DOCX_NAME))
+        texts = [paragraph.text for paragraph in doc.paragraphs]
+        self.assertIn("Введение", texts)
+        self.assertNotIn("Задание 1", texts)
+
+    def test_deskdive_goal_names_the_output_file_and_step_texts(self) -> None:
+        plan = docx_plan(values=["заголовок 1: Введение"])
+        plan["steps"].append(
+            {
+                "step": 2,
+                "action": "Выполнение задания 1",
+                "details": "Вставить объект WordArt.",
+                "values": ["Задание 1", "Текст статьи"],
+                "needs_person": False,
+            }
+        )
+        job = write_job(self.root / "goal", plan)
+        result = office_build.build_job(job, plan)
+        routed = [e for e in result["steps"] if e["status"] == "deskdive"]
+
+        goal = office_build.deskdive_goal(job, plan, routed)
+
+        self.assertIn(str((job / "output" / DOCX_NAME).resolve()), goal)
+        self.assertIn("не удаляй", goal)
+        self.assertIn("Шаг 2. Выполнение задания 1", goal)
+        self.assertIn("- Текст статьи", goal)
+        self.assertIn("Ctrl+S", goal)
+
+
 class DeskRoutingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -1179,6 +1326,36 @@ class DeskRoutingTests(unittest.TestCase):
         self.assertIn("disk full", result["error"])
         report = json.loads((job / "report.json").read_text(encoding="utf-8"))
         self.assertEqual(report["build"]["error"], "disk full")
+
+    def test_build_failure_with_a_deskdive_step_fails_before_the_loop(self) -> None:
+        plan = docx_plan(values=["заголовок 1: Введение"])
+        plan["steps"].append(
+            {
+                "step": 2,
+                "action": "Выполнение задания 1",
+                "details": "Вставить объект WordArt и фигуры.",
+                "values": ["Задание 1"],
+                "needs_person": False,
+            }
+        )
+        job = write_job(self.root / "buildfaildesk", plan)
+        (job / "methodic.txt").write_text(
+            "--- Страница 1 ---\nСоздайте файл работы по заданию.\n",
+            encoding="utf-8",
+        )
+        llm = FakeVisionLLM('{"action":"done","summary":"ok"}')
+        bridge = FakeBridge()
+
+        with unittest.mock.patch.object(
+            office_build, "build_job", side_effect=RuntimeError("file is locked")
+        ):
+            result = self.run_loop(job, llm, bridge)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "build_failed")
+        self.assertIn("file is locked", result["error"])
+        self.assertEqual(bridge.started, 0)
+        self.assertEqual(llm.calls, [])
 
     def test_office_plan_with_screen_step_continues_to_the_loop(self) -> None:
         plan = docx_plan(values=["заголовок 1: Введение"])

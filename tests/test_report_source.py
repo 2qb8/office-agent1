@@ -500,5 +500,101 @@ class FinishReportTests(unittest.TestCase):
         self.assertEqual(len(llm.calls), 0)
 
 
+class ClaimCheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_claim_is_refused_when_the_structure_shows_zero(self) -> None:
+        cases = (
+            ("Я разбил текст на две колонки.", "columns"),
+            ("Я вставил объект WordArt в заголовок.", "wordart"),
+            ("Я добавил текстовое поле с подписью.", "text_boxes"),
+            ("Я нарисовал фигуры и блок-схему на странице.", "shapes"),
+            ("Я вставил формулы в документ.", "formulas"),
+        )
+
+        for text, feature in cases:
+            with self.subTest(feature=feature):
+                problems = report_source.claim_problems(text, {feature: 0})
+                self.assertTrue(problems, text)
+                self.assertIn("build.json", problems[0])
+                self.assertEqual(
+                    report_source.claim_problems(text, {feature: 2}), []
+                )
+                # One column is still not two columns.
+                self.assertEqual(
+                    bool(report_source.claim_problems(text, {feature: 1})),
+                    feature == "columns",
+                )
+
+    def test_plain_text_without_feature_words_passes(self) -> None:
+        self.assertEqual(
+            report_source.claim_problems(
+                "Я задал стили, заголовки и параметры страницы.",
+                {},
+            ),
+            [],
+        )
+
+    def test_validate_rejects_a_reply_claiming_absent_wordart(self) -> None:
+        job, _ = prepare_job(self.root, "claims")
+        facts = report_source.collect_facts(job)
+        reply = json.loads(valid_reply_text(DOCX_NAME))
+        reply["work"] = [
+            "Я вставил объект WordArt и разбил текст на две колонки."
+        ]
+
+        with self.assertRaises(ValueError) as caught:
+            report_source.validate_source(reply, facts)
+
+        message = str(caught.exception)
+        self.assertIn("claims объект WordArt", message)
+        self.assertIn("claims две колонки", message)
+        self.assertEqual(facts["features"]["wordart"], 0)
+        self.assertEqual(facts["features"]["columns"], 1)
+
+    def test_report_check_fails_on_an_unsupported_claim(self) -> None:
+        job, _ = prepare_job(self.root, "claimcheck")
+        facts = report_source.collect_facts(job)
+        reply = json.loads(valid_reply_text(DOCX_NAME))
+        reply["conclusions"] = [
+            "Я нарисовал фигуры и вставил текстовые поля, файл готов."
+        ]
+        source = report_source.build_report_source(facts, reply)
+
+        built = report_source.build_report(job, source)
+
+        self.assertFalse(built["ok"])
+        self.assertTrue(
+            any("claim:" in item for item in built["failures"]),
+            built["failures"],
+        )
+
+    def test_finish_report_fails_when_the_reply_claims_absent_features(self) -> None:
+        job, _ = prepare_job(self.root, "claimfinish")
+        reply = json.loads(valid_reply_text(DOCX_NAME))
+        reply["work"] = ["Я вставил объект WordArt и фигуры в документ."]
+        llm = FakeTextLLM(json.dumps(reply, ensure_ascii=False))
+
+        info = report_source.finish_report(job, llm=llm)
+
+        self.assertEqual(info["status"], "report_failed")
+        self.assertIn("claims", info["error"])
+        self.assertFalse((job / "output" / "report.docx").exists())
+
+    def test_structure_lists_feature_counts(self) -> None:
+        job, _ = prepare_job(self.root, "structure")
+        facts = report_source.collect_facts(job)
+        structure = facts["files"][0]["structure"]
+
+        self.assertIn("колонок в разделе: 1", structure)
+        self.assertIn("объектов WordArt: 0", structure)
+        self.assertIn("текстовых полей: 0", structure)
+        self.assertIn("фигур и графических объектов: 0", structure)
+        self.assertIn("формул: 0", structure)
+
+
 if __name__ == "__main__":
     unittest.main()

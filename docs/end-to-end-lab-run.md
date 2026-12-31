@@ -50,3 +50,55 @@ build → own check → report text → report file → report check.
    Art и рисованных объектов", but the built file does not contain them.
 5. Add report figures if needed (the report has 0 figures because Word/Excel
    pages cannot be rendered in this environment).
+
+## Run: Лаб 12 again with per-step routing to DeskDive
+
+- Date: 2026-12-31 (Asia/Novosibirsk, +07:00)
+- Code: `deskdive-bridge` with per-step routing, the DeskDive goal on the
+  lab's own output file, and the report claim check.
+- Job folder: `jobs/step7-lab12` (untracked; new folder, older jobs untouched)
+- Plan: 6 steps, 1 output file `Лаб12.docx`, 3 tasks, 0 criteria.
+- Routing (per step, in `build.json`):
+  - Python builder: step 6 (saves `Лаб12.docx`, blank fields ФИО, группа).
+    Step 1 ("Подготовка рабочего окружения") has no values and no file
+    target: it is passed to the loop as an extra line, not built.
+  - DeskDive: steps 2, 3, 4, 5. Reasons in plain words: step 2 needs Word
+    tools the Python builder lacks (shapes and schemes, WordArt, text boxes
+    and labels, wrap and grouping, two columns); steps 3 and 4 need drawn
+    schemes and a block diagram; step 5 needs the formula editor / Word
+    formulas. `needs_person` stayed on none of the steps.
+- DeskDive loop (real Word, Gemini free vision route, max 60 steps): the
+  goal named the full path of `jobs/step7-lab12/output/Лаб12.docx` and the
+  exact step texts. The loop opened the file in real Word (Win+R, path,
+  Enter), kept the builder's file, typed the texts of tasks 1–4 into the
+  document (title, article, labels `Задание 1`…`Задание 4`, task 2/3/4
+  captions and lines), pressed Ctrl+S (Word title showed "Saved to this
+  PC") and tried ribbon commands for the drawing tasks.
+- Lab check (round 1, at step 39): 13/14 passed, 1 failed — the caption
+  «Рис. 1. Юбилей художника» was not typed. The check feedback went back
+  to the loop.
+- Final status of the run: `invalid_action` (the model sent `y: 892`
+  instead of a 0..1 coordinate after the check failure), steps 42/60,
+  42 screenshots, 3 min 39 s, `ok` false, `DeskDive loop: steps=2, 3, 4, 5
+  status=invalid_action`. Before that, 4 earlier attempts in the same job
+  folder failed cleanly too: `deskdive_error` (input_unavailable right
+  after Word opened), `invalid_action` (bad JSON), `deskdive_error`
+  (input_unavailable after 3 refreshes), `deskdive_error` (DeskDive state
+  `nack` on a repeated Ctrl+S). After those runs the loop now retries
+  `input_unavailable` and `nack` after a fresh observation.
+- What DeskDive did NOT do: no two-column layout, WordArt, text boxes,
+  drawn shapes or schemes, PC block diagram, or Word formulas. The final
+  file structure shows 1 column, 0 WordArt objects, 0 text boxes, 0 shapes,
+  0 formulas. The model typed the task texts, then tried ribbon keys; the
+  last screenshot shows the Windows Run dialog reopened with the file path.
+- Report: not built (`report.docx` absent) because the lab check did not
+  pass; no report claim could be made.
+- Output: `jobs/step7-lab12/output/Лаб12.docx` — 27 659 bytes, 13 non-empty
+  paragraphs, no personal placeholders. Screenshots:
+  `jobs/step7-lab12/evidence/desktop/observe-001.jpg` … `observe-042.jpg`.
+- Report honesty: `report_source.claim_problems` is called by
+  `validate_source` and by `scripts/job_report.py check_report`; a text
+  claim of two columns, WordArt, text boxes, shapes or Word formulas fails
+  when the file structure shows 0 (needs 2 for columns). Covered by tests
+  in `tests/test_report_source.py` and the fake-server DeskDive-step tests
+  in `tests/test_deskdive.py`.

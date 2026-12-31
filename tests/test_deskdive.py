@@ -310,7 +310,23 @@ while True:
                     },
                 })
         elif name == "desktop_act":
-            if MODE in {
+            if MODE in {"refuse_once", "nack_once"} and not ACTED:
+                ACTED = True
+                data = (
+                    {"state": {"refused": "input_unavailable"}}
+                    if MODE == "refuse_once"
+                    else {"state": "nack"}
+                )
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(data)}],
+                        "structuredContent": data,
+                        "isError": True,
+                    },
+                })
+            elif MODE in {
                 "review",
                 "review_act",
                 "review_act_approve",
@@ -1477,6 +1493,31 @@ class DeskAgentTests(FakeServerCase):
         self.assertEqual(len(llm.options), 2)
         self.assertEqual(llm.options[1]["max_tokens"], 1800)
 
+    def test_transient_input_refusal_is_retried_and_the_loop_continues(self):
+        for mode in ("refuse_once", "nack_once"):
+            with self.subTest(mode=mode):
+                llm = ScriptedVisionLLM(
+                    [
+                        '{"action":"type","text":"hello"}',
+                        '{"action":"type","text":"hello"}',
+                        '{"action":"done","summary":"Typed hello"}',
+                    ]
+                )
+                result = run_desk_task(
+                    self.job,
+                    "Type hello",
+                    max_steps=5,
+                    bridge=self.bridge(mode),
+                    llm=llm,
+                )
+
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(result["status"], "done")
+                self.assertTrue(result["history"][0].get("retry"))
+                # One refused act and one act that went through after it.
+                self.assertEqual(len(self.tools_called("desktop_act")), 2)
+                self.log.unlink()
+
     def test_stop_flag_stops_before_the_first_action(self):
         (self.job / "STOP").write_text("stop\n", encoding="utf-8")
         llm = ScriptedVisionLLM(['{"action":"done"}'])
@@ -2064,6 +2105,148 @@ class DeskCliTests(FakeServerCase):
         self.assertEqual(code, 0, buffer.getvalue())
         self.assertIn("stopped", buffer.getvalue().lower())
         self.assertEqual(len(self.tools_called("session_stop")), 1)
+
+
+class DeskStepLLM:
+    """Vision actions for the DeskDive screen loop, report text for the report."""
+
+    def __init__(self, actions, report, file_name: str) -> None:
+        self.actions = list(actions)
+        self.report = report
+        self.file_name = file_name
+        self.provider = "fake"
+        self.model = "fake-vision"
+        self.route = "injected"
+        self.calls: list = []
+        self.action_calls = 0
+
+    def generate(self, messages, **kwargs) -> str:
+        self.calls.append(messages)
+        system = ""
+
+        if isinstance(messages, list) and messages and isinstance(messages[0], dict):
+            system = str(messages[0].get("content") or "")
+
+        if "ONE next action" in system:
+            index = min(self.action_calls, len(self.actions) - 1)
+            self.action_calls += 1
+            return self.actions[index]
+
+        return self.report
+
+
+class DeskDiveStepTests(FakeServerCase):
+    """A Word drawing step goes from the Python build to the DeskDive loop."""
+
+    def make_job(self):
+        from tests.test_office_build import DOCX_NAME, docx_plan, write_office_job
+
+        plan = docx_plan()
+        plan["steps"].append(
+            {
+                "step": 2,
+                "action": f"Выполнение задания 1 в {DOCX_NAME}",
+                "details": "Применить двухколоночный набор, вставить объект "
+                "WordArt и фигуры.",
+                "values": [],
+                "needs_person": False,
+            }
+        )
+        job = write_office_job(self.job, plan)
+        (job / "methodic.txt").write_text(
+            "--- Страница 1 ---\nСоздайте файл работы по заданию.\n",
+            encoding="utf-8",
+        )
+        return job, plan, DOCX_NAME
+
+    def run_step(self, job, llm, max_steps: int = 6) -> dict:
+        return desk_agent.run_desk_task(
+            job,
+            "Сделай работу",
+            max_steps=max_steps,
+            bridge=self.bridge("normal"),
+            llm=llm,
+        )
+
+    def test_routed_step_runs_in_desdive_loop_then_check_and_report(self):
+        from tests.test_office_build import report_reply
+
+        job, plan, name = self.make_job()
+        llm = DeskStepLLM(
+            [
+                '{"action":"click","x":0.5,"y":0.3}',
+                '{"action":"type","text":"Задание 1"}',
+                '{"action":"done","summary":"Opened the file in Word, added WordArt, saved and closed."}',
+            ],
+            report_reply(name),
+            name,
+        )
+
+        result = self.run_step(job, llm, max_steps=8)
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["status"], "done")
+        by_step = {entry["step"]: entry for entry in result["build"]["steps"]}
+        self.assertEqual(by_step[1]["status"], "built")
+        self.assertEqual(by_step[2]["status"], "deskdive")
+        self.assertEqual(result["deskdive"]["status"], "done")
+        self.assertEqual(result["deskdive"]["steps"][0]["step"], 2)
+        self.assertIn("WordArt", result["deskdive"]["steps"][0]["why"])
+        # Real screen loop: the fake DeskDive server got the actions.
+        self.assertEqual(len(self.tools_called("desktop_act")), 2)
+        self.assertEqual(len(self.tools_called("session_stop")), 1)
+        # The goal tells the loop to open the lab's own output file in Word.
+        first_prompt = llm.calls[0][1]["content"][0]["text"]
+        self.assertIn(str((job / "output" / name).resolve()), first_prompt)
+        self.assertIn("Выполнение задания 1", first_prompt)
+        self.assertIn("Открой готовый файл работы в Word", first_prompt)
+        self.assertEqual(result["report"]["status"], "done")
+        self.assertTrue((job / "output" / "report.docx").is_file())
+        log = (job / "run.log").read_text(encoding="utf-8")
+        self.assertIn("ROUTE step 2 -> DeskDive", log)
+        self.assertIn("DeskDive loop: steps=2 status=done", log)
+        stored = json.loads((job / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored["deskdive"]["status"], "done")
+
+    def test_ask_in_desdive_loop_fails_cleanly_without_a_report(self):
+        from tests.test_office_build import report_reply
+
+        job, plan, name = self.make_job()
+        llm = DeskStepLLM(
+            ['{"action":"ask","question":"Which shapes should I draw?"}'],
+            report_reply(name),
+            name,
+        )
+
+        result = self.run_step(job, llm)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "needs_human")
+        self.assertEqual(result["question"], "Which shapes should I draw?")
+        self.assertEqual(result["deskdive"]["status"], "needs_human")
+        self.assertFalse((job / "output" / "report.docx").exists())
+        stored = json.loads((job / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored["status"], "needs_human")
+        self.assertEqual(stored["deskdive"]["status"], "needs_human")
+        log = (job / "run.log").read_text(encoding="utf-8")
+        self.assertIn("DeskDive loop: steps=2 status=needs_human", log)
+
+    def test_stop_file_stops_the_desdive_loop_before_any_action(self):
+        from tests.test_office_build import report_reply
+
+        job, plan, name = self.make_job()
+        (job / "STOP").write_text("stop", encoding="utf-8")
+        llm = DeskStepLLM(['{"action":"done","summary":"x"}'], report_reply(name), name)
+
+        result = self.run_step(job, llm)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "stopped")
+        self.assertIn("Stop flag", result["error"])
+        self.assertEqual(self.tools_called("desktop_act"), [])
+        self.assertEqual(llm.action_calls, 0)
+        self.assertEqual(result["deskdive"]["status"], "stopped")
+        self.assertFalse((job / "output" / "report.docx").exists())
 
 
 if __name__ == "__main__":

@@ -944,6 +944,7 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             "review_waits": payload.get("review_waits") or [],
             "check": payload.get("check"),
             "build": payload.get("build"),
+            "deskdive": payload.get("deskdive"),
             "report": payload.get("report"),
             "needs_fill": (payload.get("build") or {}).get("needs_fill") or [],
             "blank_fields": (payload.get("build") or {}).get("blank_fields") or [],
@@ -1086,6 +1087,7 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
                 f"route={entry.get('route')}"
                 + (f" notes={note[:240]}" if note else "")
                 + (f" reason={entry.get('reason')}" if entry.get("reason") else "")
+                + (f" why={entry['why']}" if entry.get("why") else "")
                 + (f" error={str(entry.get('error'))[:240]}" if entry.get("error") else "")
             )
 
@@ -1107,6 +1109,38 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             lines.append(
                 f"BLANK FIELD: {item.get('field')} — {item.get('file')}: "
                 f"{item.get('where')}"
+            )
+
+    desk_info = payload.get("deskdive")
+
+    if isinstance(desk_info, dict):
+        steps_text = ", ".join(
+            str(item.get("step"))
+            for item in desk_info.get("steps") or []
+            if isinstance(item, dict)
+        )
+        lines.append(
+            f"DeskDive loop: steps={steps_text or '-'} "
+            f"status={desk_info.get('status')}"
+        )
+
+        for item in desk_info.get("steps") or []:
+            if not isinstance(item, dict):
+                continue
+
+            lines.append(
+                f"ROUTE step {item.get('step')} -> DeskDive "
+                f"({item.get('file')}): {item.get('why') or ''}"
+            )
+
+        if desk_info.get("summary"):
+            lines.append(
+                f"DeskDive summary: {str(desk_info['summary'])[:400]}"
+            )
+
+        if desk_info.get("error"):
+            lines.append(
+                f"DeskDive error: {str(desk_info['error'])[:300]}"
             )
 
     report_info = payload.get("report")
@@ -1349,10 +1383,17 @@ def _run_build_phase(
                     "file": entry.get("file"),
                     "route": "python_builder",
                 },
-                "ok": entry.get("status") == "built",
+                "ok": entry.get("status") in {"built", "deskdive"},
                 "status": entry.get("status"),
-                "route": "python_builder",
+                "route": "deskdive"
+                if entry.get("status") == "deskdive"
+                else "python_builder",
                 "applied": entry.get("applied"),
+                **(
+                    {"why": entry.get("why")}
+                    if entry.get("why")
+                    else {}
+                ),
                 **(
                     {"reason": entry.get("reason")}
                     if entry.get("reason")
@@ -1372,6 +1413,59 @@ def _run_build_phase(
         )
 
     return plan
+
+
+def _finish_report_phase(
+    job_path: Path,
+    payload: dict[str, Any],
+    llm: Any = None,
+    ok_summary: str = "",
+) -> dict[str, Any]:
+    """A passed check ends with the report: AI text, report.docx, check."""
+
+    try:
+        _write_task_report(job_path, payload)
+    except OSError:
+        pass
+
+    try:
+        info = report_source.finish_report(job_path, llm=llm)
+    except Exception as exc:
+        info = {
+            "status": "report_failed",
+            "error": str(exc)[:600],
+            "failures": [],
+        }
+
+    payload["report"] = info
+    report_ok = info.get("status") == "done"
+
+    if report_ok:
+        if ok_summary:
+            payload["summary"] = ok_summary
+    else:
+        payload["status"] = "report_failed"
+        payload["ok"] = False
+        payload["error"] = "The report failed: " + str(
+            info.get("error") or "unknown error"
+        )[:300]
+
+    payload["history"].append(
+        {
+            "step": 0,
+            "action": {"action": "report", "route": "report_ai"},
+            "ok": report_ok,
+            "status": info.get("status"),
+            "route": "report_ai",
+            "path": info.get("path") or "",
+            **(
+                {"error": info.get("error")}
+                if info.get("error")
+                else {}
+            ),
+        }
+    )
+    return payload
 
 
 def _finish_office_job(
@@ -1464,49 +1558,12 @@ def _finish_office_job(
 
     # A passed lab ends with the report: AI text, report.docx, report check.
     if payload["status"] == "done":
-        try:
-            _write_task_report(job_path, payload)
-        except OSError:
-            pass
-
-        try:
-            info = report_source.finish_report(job_path, llm=llm)
-        except Exception as exc:
-            info = {
-                "status": "report_failed",
-                "error": str(exc)[:600],
-                "failures": [],
-            }
-
-        payload["report"] = info
-        report_ok = info.get("status") == "done"
-
-        if report_ok:
-            payload["summary"] = (
-                "Files built by the Python builder; the check passed; "
-                "report.docx built and checked."
-            )
-        else:
-            payload["status"] = "report_failed"
-            payload["ok"] = False
-            payload["error"] = "The report failed: " + str(
-                info.get("error") or "unknown error"
-            )[:300]
-
-        payload["history"].append(
-            {
-                "step": 0,
-                "action": {"action": "report", "route": "report_ai"},
-                "ok": report_ok,
-                "status": info.get("status"),
-                "route": "report_ai",
-                "path": info.get("path") or "",
-                **(
-                    {"error": info.get("error")}
-                    if info.get("error")
-                    else {}
-                ),
-            }
+        _finish_report_phase(
+            job_path,
+            payload,
+            llm,
+            "Files built by the Python builder; the check passed; "
+            "report.docx built and checked.",
         )
 
     try:
@@ -1575,8 +1632,14 @@ def run_desk_task(
 
     # A .docx/.xlsx step is built by Python, not clicked on screen.
     build_plan = _run_build_phase(job_path, payload)
+    deskdive_entries: list[dict[str, Any]] = []
 
     if build_plan is not None:
+        if (payload.get("build") or {}).get("error"):
+            # The build failed (for example a locked output file): never
+            # fall through to the screen loop with a stale goal.
+            return _finish_office_job(job_path, payload, llm=llm)
+
         plan_files = [str(name) for name in build_plan.get("output_files") or []]
         plan_deliverable = str(build_plan.get("deliverable") or "")
         remaining = [
@@ -1587,9 +1650,46 @@ def run_desk_task(
             and office_build.step_target(step, plan_files, plan_deliverable)
             is None
         ]
+        build_info = payload.get("build") or {}
+        deskdive_entries = [
+            entry
+            for entry in build_info.get("steps") or []
+            if isinstance(entry, dict) and entry.get("status") == "deskdive"
+        ]
 
-        if not remaining:
+        if not remaining and not deskdive_entries:
             return _finish_office_job(job_path, payload, llm=llm)
+
+        if deskdive_entries:
+            # The routed steps are done by the DeskDive loop in real Word on
+            # the lab's own output file; the loop gets a goal with the file
+            # path and the exact step texts.
+            loop_goal = office_build.deskdive_goal(
+                job_path, build_plan, deskdive_entries
+            )
+
+            if remaining:
+                extra = [
+                    f"{step.get('step')}. {step.get('action') or ''}"
+                    for step in remaining
+                ]
+                loop_goal += "\n\nДополнительные шаги:\n" + "\n".join(extra)
+
+            goal_text = " ".join(loop_goal.split())
+            payload["goal"] = goal_text
+            payload["deskdive"] = {
+                "status": "pending",
+                "steps": [
+                    {
+                        "step": entry.get("step"),
+                        "action": entry.get("action"),
+                        "file": entry.get("file"),
+                        "why": entry.get("why") or "",
+                        "features": entry.get("features") or [],
+                    }
+                    for entry in deskdive_entries
+                ],
+            }
 
     chosen_route = None
     client = llm
@@ -2137,11 +2237,21 @@ def run_desk_task(
             except DeskDiveError as exc:
                 refresh_refusals += 1
 
+                # DeskDive can answer a repeated key (for example Ctrl+S on a
+                # saved file) with the state "nack": nothing was changed, the
+                # screen read again lets the model decide anew.
+                transient_nack = (
+                    exc.kind == "protocol"
+                    and "unknown session state 'nack'" in str(exc)
+                )
+
                 if (
-                    exc.kind == "refused"
-                    and exc.detail in REFRESH_REFUSALS
-                    and refresh_refusals <= MAX_REFRESH_REFUSALS
-                ):
+                    (
+                        exc.kind == "refused"
+                        and exc.detail in REFRESH_REFUSALS
+                    )
+                    or transient_nack
+                ) and refresh_refusals <= MAX_REFRESH_REFUSALS:
                     # The screen changed before DeskDive sent any input.
                     # Read the screen again and let the model decide anew.
                     history.append(
@@ -2171,6 +2281,9 @@ def run_desk_task(
                 )
                 break
 
+            # An action went through: the refresh retry budget is fresh
+            # again for the next transient refusal.
+            refresh_refusals = 0
             history.append(
                 {
                     "step": step,
@@ -2224,6 +2337,30 @@ def run_desk_task(
             "failed": last.get("failed"),
             "not_checked": last.get("not_checked"),
         }
+
+    if deskdive_entries:
+        desk_info = payload.setdefault("deskdive", {"steps": []})
+        desk_info.update(
+            {
+                "status": status,
+                "summary": final_summary,
+                "steps_done": steps_done,
+                "screenshots": screenshots,
+                "evidence": evidence[-5:],
+                "error": error,
+            }
+        )
+
+        if status == "done":
+            # The lab check passed after the Word work: now the report must
+            # state what Word really contains; the report check is strict.
+            _finish_report_phase(
+                job_path,
+                payload,
+                llm,
+                "Builder steps built by Python; DeskDive steps done in real "
+                "Word; the check passed; report.docx built and checked.",
+            )
 
     try:
         _write_task_report(job_path, payload)

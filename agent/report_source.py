@@ -137,11 +137,25 @@ FACTS ONLY
   in the run facts mean a blank line or blank header for the student: never
   copy the words «ФИО», «фамилия», «группа» from them into your text.
 - If the run facts do not give a duration, do not mention a duration.
-- If a step is marked needs_person, it was not done by the builder: write
-  that it is left to a person. Do not describe its result. Do not write a
-  list of literature or source entries unless the run facts have real ones.
+- A build step has a status: «built» was made by the Python builder;
+  «deskdive» means the step was done (or handed) to the DeskDive loop in
+  real Word on the PC: look at the «deskdive» facts (status, summary) and
+  say plainly what was really done in Word and, if the summary says
+  something was not done, say so. Do not write that a deskdive step stayed
+  with a person. «skipped» with reason needs_person was not done: say in
+  plain words that it is left to a person and why (use the «why» text).
+  Do not describe the result of a skipped step. Do not write a list of
+  literature or source entries unless the run facts have real ones.
+- The run facts have «features» counts from the real file structure
+  (columns, wordart, text_boxes, shapes, formulas, tables, pictures).
+  Never claim a feature is present when its count is 0. In particular do
+  not write «две колонки», «WordArt», «текстовые поля», «надписи»,
+  «фигуры», «рисованные объекты», «схемы», «блок-схема» or «формулы»
+  unless the matching count is above zero. Describe only what the file
+  structure and the build steps really show.
 - If the check result has NOT CHECKED criteria or failures, state them as
-  they are; do not claim they passed.
+  they are; do not claim they passed. A criterion judged only from a
+  picture is NOT CHECKED: say it was not checked automatically.
 
 SECTIONS
 - "theory": short theory about the topic of the lab (for example Word
@@ -150,9 +164,11 @@ SECTIONS
   tags and attributes; or Python code). Write it in your own words. Do NOT
   copy sentences of the methodic text: no run of 8 or more words from it.
   Two or three paragraphs are enough.
-- "work": the real order of the build steps from the run facts. Name the real
-  check numbers and the real result of the check. If the builder skipped or
-  rejected values, say what happened.
+- "work": the real order of the steps from the run facts: which steps the
+  Python builder did, which steps DeskDive did in real Word on the PC and
+  what its summary says, which steps were left to a person and why. Name
+  the real check numbers and the real result of the check. If the builder
+  skipped or rejected values, say what happened.
 - "section4_intro": for a Word or Excel lab write the key actions (what was
   set, inserted, calculated, built); the file structure table is added by
   code. For an HTML or Python lab write short notes to the real code below.
@@ -179,6 +195,62 @@ def _read_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{path.name} must hold a JSON object")
     return value
+
+
+def _local_name(tag: Any) -> str:
+    return str(tag).rsplit("}", 1)[-1]
+
+
+VML_SHAPES = {
+    "shape",
+    "rect",
+    "oval",
+    "roundrect",
+    "line",
+    "group",
+    "polyline",
+    "curve",
+    "arc",
+}
+
+
+def _docx_features(path: Path) -> dict[str, int]:
+    """What the Word XML really holds: columns, WordArt, text boxes, shapes, formulas."""
+
+    from docx import Document
+
+    document = Document(str(path))
+    columns = 1
+    text_boxes = 0
+    wordart = 0
+    shapes = 0
+    formulas = 0
+
+    for element in document.element.iter():
+        name = _local_name(element.tag)
+
+        if name == "cols":
+            for key, value in element.attrib.items():
+                if _local_name(key) == "num" and str(value).isdigit():
+                    columns = max(columns, int(value))
+        elif name == "txbxContent":
+            text_boxes += 1
+        elif name == "oMath":
+            formulas += 1
+        elif name in {"prstTxWarp", "textpath"}:
+            wordart += 1
+        elif name == "wsp" or name in VML_SHAPES:
+            shapes += 1
+
+    return {
+        "columns": columns,
+        "text_boxes": text_boxes,
+        "wordart": wordart,
+        "shapes": shapes,
+        "formulas": formulas,
+        "tables": len(document.tables),
+        "pictures": len(document.inline_shapes),
+    }
 
 
 def _docx_structure(path: Path) -> str:
@@ -224,6 +296,7 @@ def _docx_structure(path: Path) -> str:
         if section.header.paragraphs:
             header_blank = True
 
+    features = _docx_features(path)
     parts = [
         f"абзацев с текстом: {len(paragraphs)}",
         f"заголовков: {len(headings)}",
@@ -231,6 +304,11 @@ def _docx_structure(path: Path) -> str:
         f"таблиц: {tables}",
         f"рисунков: {pictures}",
         f"разделов: {len(sections)} (ориентация: {', '.join(orientations)})",
+        f"колонок в разделе: {features['columns']}",
+        f"текстовых полей: {features['text_boxes']}",
+        f"объектов WordArt: {features['wordart']}",
+        f"фигур и графических объектов: {features['shapes']}",
+        f"формул: {features['formulas']}",
         "оглавление: " + ("есть" if has_toc else "нет"),
         "номера страниц: " + ("есть" if has_pages else "нет"),
     ]
@@ -274,6 +352,95 @@ def _xlsx_structure(path: Path) -> str:
     return "; ".join(parts)
 
 
+def _xlsx_features(path: Path) -> dict[str, int]:
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(str(path), data_only=False)
+    formulas = sum(
+        1
+        for sheet in workbook.worksheets
+        for row in sheet.iter_rows()
+        for cell in row
+        if isinstance(cell.value, str) and cell.value.startswith("=")
+    )
+    charts = sum(
+        len(getattr(sheet, "_charts", []))
+        for sheet in list(workbook.worksheets)
+        + list(getattr(workbook, "chartsheets", []))
+    )
+    sheets_count = len(workbook.worksheets)
+    workbook.close()
+    return {"formulas": formulas, "charts": charts, "sheets": sheets_count}
+
+
+# Words that claim a feature is present in the work. A claim is refused when
+# the build facts and the file structure show none of it (count 0).
+FEATURE_CLAIMS: list[tuple[str, str, re.Pattern[str]]] = [
+    (
+        "columns",
+        "две колонки",
+        re.compile(
+            r"двухколоночн|\bв\s+две\s+колонк|\bдве\s+колонк|\bна\s+две\s+колонк|"
+            r"\bколонк\w*\s+текст|\bтекст\w*\s+в\s+колонк|\bмногоколоночн|"
+            r"\bразби\w*[^.]{0,40}колонк",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "wordart",
+        "объект WordArt",
+        re.compile(r"word\s*art|ворд-?арт", re.IGNORECASE),
+    ),
+    (
+        "text_boxes",
+        "текстовые поля и надписи",
+        re.compile(r"\bтекстов\w*\s+пол|\bнадпис", re.IGNORECASE),
+    ),
+    (
+        "shapes",
+        "фигуры и рисованные объекты",
+        re.compile(
+            r"\bфигур|\bрисованн|\bнарисова|\bблок-?схем|\bсхем[аыуе]\b|"
+            r"\bовал|\bпрямоугольник|\bстрелк|\bграфическ\w*\s+объект|"
+            r"\bsmartart|\bавтофигур",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "formulas",
+        "формулы",
+        re.compile(r"\bформул\w*", re.IGNORECASE),
+    ),
+]
+CLAIM_KEYS = ("task_intro", "work", "section4_intro", "conclusions")
+# A claim needs at least this count in the real file structure.
+CLAIM_MIN = {"columns": 2}
+
+
+def claim_problems(text: str, features: dict[str, Any] | None) -> list[str]:
+    """Claims of features that build facts and file structure do not show."""
+
+    counts = features or {}
+    problems: list[str] = []
+    seen: set[str] = set()
+
+    for key, label, pattern in FEATURE_CLAIMS:
+        if label in seen or not pattern.search(text or ""):
+            continue
+
+        have = int(counts.get(key) or 0)
+        need = int(CLAIM_MIN.get(key, 1))
+
+        if have < need:
+            seen.add(label)
+            problems.append(
+                f"the text claims {label}, but build.json and the file "
+                f"structure do not show it (count {have}; need at least {need})"
+            )
+
+    return problems
+
+
 def _file_facts(job: Path, name: str) -> dict[str, Any]:
     path = job / "output" / Path(str(name)).name
 
@@ -282,10 +449,14 @@ def _file_facts(job: Path, name: str) -> dict[str, Any]:
 
     suffix = path.suffix.lower()
 
+    features: dict[str, int] = {}
+
     if suffix == ".docx":
         structure = _docx_structure(path)
+        features = _docx_features(path)
     elif suffix in {".xlsx", ".xlsm"}:
         structure = _xlsx_structure(path)
+        features = _xlsx_features(path)
     else:
         structure = f"файл с кодом, размер {path.stat().st_size} байт"
 
@@ -293,6 +464,7 @@ def _file_facts(job: Path, name: str) -> dict[str, Any]:
         "name": path.name,
         "size_bytes": path.stat().st_size,
         "structure": structure,
+        "features": features,
     }
 
 
@@ -420,10 +592,52 @@ def collect_facts(job: Path | str, now: float | None = None) -> dict[str, Any]:
                 "status": entry.get("status"),
                 "applied": entry.get("applied"),
                 "reason": entry.get("reason") or "",
+                "why": entry.get("why") or "",
+                "features": entry.get("features") or [],
                 "rejected": entry.get("rejected") or [],
                 "notes": entry.get("notes") or [],
             }
         )
+
+    features: dict[str, int] = {}
+
+    for item in files:
+        for key, value in (item.get("features") or {}).items():
+            if key in {"sheets"}:
+                features[key] = max(int(features.get(key) or 0), int(value or 0))
+            elif key == "columns":
+                features[key] = max(int(features.get(key) or 0), int(value or 0))
+            else:
+                features[key] = int(features.get(key) or 0) + int(value or 0)
+
+    deskdive_raw = report.get("deskdive") or {}
+    deskdive_steps = [
+        item
+        for item in build_steps
+        if item.get("status") == "deskdive"
+    ]
+    deskdive_facts = {
+        "steps": [
+            {
+                "step": item.get("step"),
+                "action": item.get("step_action")
+                or next(
+                    (
+                        str(step.get("action") or "")
+                        for step in steps_facts
+                        if step.get("step") == item.get("step")
+                    ),
+                    "",
+                ),
+                "file": item.get("file"),
+                "why": item.get("why") or "",
+            }
+            for item in deskdive_steps
+        ],
+        "status": deskdive_raw.get("status") or "",
+        "summary": deskdive_raw.get("summary") or "",
+        "screenshots": deskdive_raw.get("screenshots"),
+    }
 
     check_facts = {
         "status": last.get("status"),
@@ -457,6 +671,10 @@ def collect_facts(job: Path | str, now: float | None = None) -> dict[str, Any]:
             "needs_fill": build.get("needs_fill") or [],
         },
         "needs_person": needs_person,
+        "person_reasons": build.get("person_reasons") or {},
+        "deskdive_reasons": build.get("deskdive_reasons") or {},
+        "deskdive": deskdive_facts,
+        "features": features,
         "needs_fill": [
             str(item)
             for item in build.get("needs_fill") or []
@@ -482,6 +700,7 @@ def collect_facts(job: Path | str, now: float | None = None) -> dict[str, Any]:
         json.dumps(check_facts, ensure_ascii=False, default=str),
         json.dumps(files, ensure_ascii=False, default=str),
         json.dumps(run, ensure_ascii=False, default=str),
+        json.dumps(deskdive_facts, ensure_ascii=False, default=str),
     ]
     source_text = "\n".join(source_parts)
     facts["source_text"] = source_text
@@ -738,6 +957,11 @@ def validate_source(source: dict[str, list[str]], facts: dict[str, Any]) -> None
                     problems.append(
                         f"{label}: copies {COPIED_RUN_WORDS}+ words from the methodic"
                     )
+
+    claim_text = "\n".join(
+        text for key in CLAIM_KEYS for text in source.get(key) or []
+    )
+    problems += claim_problems(claim_text, facts.get("features") or {})
 
     social = ("литератур", "источник")
     low_all = text_all.lower()

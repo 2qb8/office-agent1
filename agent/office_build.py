@@ -1073,6 +1073,202 @@ def step_target(
 
 
 # ----------------------------------------------------------------------
+# Step routing: Python builder, DeskDive loop or a person
+# ----------------------------------------------------------------------
+
+# Word tools the Python builder cannot use. A step whose action or details
+# name them goes to the DeskDive loop in real Word on the PC. Strong markers
+# route a step even when the planner did not mark it needs_person; broad
+# markers route only a needs_person step (so a topic phrase like «создание
+# графических объектов и формул» in a plain builder step is not routed).
+WORD_STRONG_RULES: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "рисование фигур и схем",
+        re.compile(
+            r"\bрисован|\bнарисов|\bначерт|\bфигур|\bблок-?схем|\bовал|\bпрямоугольник|\bстрелк|smartart|смарт-?арт",
+            re.IGNORECASE,
+        ),
+    ),
+    ("WordArt", re.compile(r"word\s*art|ворд-?арт", re.IGNORECASE)),
+    (
+        "надписи и текстовые поля",
+        re.compile(r"\bнадпис|текстов\w+\s+пол|text\s*box", re.IGNORECASE),
+    ),
+    (
+        "обтекание и группировка",
+        re.compile(
+            r"обтекани|группиров|вокруг рамки|позади текста|на переднем плане",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "две колонки",
+        re.compile(
+            r"\bколонк|колоночн|в две колонк|многоколоночн", re.IGNORECASE
+        ),
+    ),
+    (
+        "редактор формул",
+        re.compile(
+            r"редактор\w*\s+формул|equation|вставк\w*\s+формул|запис\w*\s+формул|набор\w*\s+формул",
+            re.IGNORECASE,
+        ),
+    ),
+    ("заливка", re.compile(r"\bзаливк", re.IGNORECASE)),
+]
+WORD_BROAD_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("схемы", re.compile(r"\bсхем", re.IGNORECASE)),
+    ("формулы Word", re.compile(r"\bформул", re.IGNORECASE)),
+    ("графические объекты", re.compile(r"\bобъект", re.IGNORECASE)),
+]
+PERSON_RULES: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "выбор реальных источников",
+        re.compile(r"литератур|\bисточник|библиограф", re.IGNORECASE),
+    ),
+    (
+        "решение человека",
+        re.compile(
+            r"выбрать|согласовать|обсудить|преподавател|своё мнение|по варианту",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+
+def route_step(
+    step: dict[str, Any],
+    files: list[str],
+    deliverable: str = "",
+) -> dict[str, Any]:
+    """Who does one plan step: python_builder, deskdive or person.
+
+    A Word step that needs Word's drawing tools (shapes, WordArt, text
+    boxes, grouping, wrap, two columns, formula editor) goes to the
+    DeskDive loop. needs_person stays only for steps a program cannot
+    decide (for example a real literature list).
+    """
+
+    target = step_target(step, files, deliverable)
+    text = f"{step.get('action') or ''} {step.get('details') or ''}"
+    needs_person = bool(step.get("needs_person"))
+    features: list[str] = []
+
+    if target and is_docx(target):
+        features = [name for name, rule in WORD_STRONG_RULES if rule.search(text)]
+
+        if needs_person:
+            for name, rule in WORD_BROAD_RULES:
+                if name not in features and rule.search(text):
+                    features.append(name)
+
+    if features and target:
+        return {
+            "route": "deskdive",
+            "target": target,
+            "features": features,
+            "reason": "нужны средства Word, которых нет у программы: "
+            + ", ".join(features),
+        }
+
+    if needs_person:
+        reasons = [name for name, rule in PERSON_RULES if rule.search(text)]
+        return {
+            "route": "person",
+            "target": target,
+            "features": [],
+            "reason": "это решает человек: "
+            + (", ".join(reasons) or "шаг нельзя решить программой"),
+        }
+
+    return {
+        "route": "python_builder",
+        "target": target,
+        "features": [],
+        "reason": "шаг собирается программой на Python",
+    }
+
+
+def deskdive_goal(
+    job: Path,
+    plan: dict[str, Any],
+    routed_entries: list[dict[str, Any]],
+) -> str:
+    """Goal text for the DeskDive loop: do the routed steps in real Word."""
+
+    job = Path(job).expanduser().resolve()
+    by_step = {
+        str(step.get("step")): step
+        for step in plan.get("steps") or []
+        if isinstance(step, dict)
+    }
+    targets: list[str] = []
+
+    for entry in routed_entries:
+        name = str(entry.get("file") or "")
+
+        if name and name not in targets:
+            targets.append(name)
+
+    lines = [
+        "Работа в Microsoft Word на этом компьютере.",
+        "Открой готовый файл работы в Word (нажми Win+R, вставь полный "
+        "путь, нажми Enter). В файле уже есть текст, сделанный программой: "
+        "не удаляй его и не создавай новый файл.",
+    ]
+
+    for name in targets:
+        path = (job / "output" / Path(name).name).resolve()
+        lines.append(f"Файл работы: {path}")
+
+    lines.append(
+        "Выполни в этом файле шаги ниже, затем сохрани файл (Ctrl+S) и "
+        "закрой Word (Alt+F4)."
+    )
+
+    for entry in routed_entries:
+        number = entry.get("step")
+        step = by_step.get(str(number)) or {}
+        lines.append("")
+        lines.append(
+            f"Шаг {number}. {step.get('action') or entry.get('action') or ''}. "
+            f"{step.get('details') or ''}".strip()
+        )
+        values = [str(value) for value in step.get("values") or []]
+
+        if values:
+            lines.append("Тексты и данные шага (вставь их в Word):")
+            lines.extend(f"- {value}" for value in values)
+
+    pictures: list[str] = []
+
+    for folder in ("input", "inputs"):
+        path = job / folder
+
+        if path.is_dir():
+            pictures.extend(
+                str(item.resolve())
+                for item in sorted(path.iterdir())
+                if item.is_file()
+                and item.suffix.lower()
+                in {".png", ".jpg", ".jpeg", ".bmp", ".gif"}
+            )
+
+    if pictures:
+        lines.append("")
+        lines.append("Рисунки для вставки (если нужны):")
+        lines.extend(f"- {item}" for item in pictures)
+
+    lines.append("")
+    lines.append(
+        "Когда всё сделано и файл сохранён, ответь done и коротко напиши, "
+        "что сделано в Word. Если DeskDive просит подтверждение действия "
+        "на экране, жди подтверждения; не нажимай Approve сам."
+    )
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------
 # Word builder
 # ----------------------------------------------------------------------
 
@@ -2168,6 +2364,9 @@ def build_job(
     inputs = job / "input"
     steps_result: list[dict[str, Any]] = []
     built_steps: list[int] = []
+    deskdive_steps: list[int] = []
+    deskdive_reasons: dict[str, str] = {}
+    person_reasons: dict[str, str] = {}
     needs_fill: list[str] = []
     blank_fields: list[str] = []
     blank_fields_where: list[dict[str, str]] = []
@@ -2212,6 +2411,22 @@ def build_job(
                 if field and place not in blank_fields_where:
                     blank_fields_where.append(place)
 
+        route = route_step(step, files, deliverable)
+
+        if route["route"] == "deskdive":
+            # Word's drawing tools are not in the Python builder: the step is
+            # handed to the DeskDive loop on the PC, in real Word.
+            number = int(step.get("step") or len(steps_result) + 1)
+            entry["route"] = "deskdive"
+            entry["status"] = "deskdive"
+            entry["reason"] = "real_app_tools"
+            entry["why"] = route["reason"]
+            entry["features"] = route["features"]
+            deskdive_steps.append(number)
+            deskdive_reasons[str(number)] = route["reason"]
+            steps_result.append(entry)
+            continue
+
         if step.get("needs_person"):
             # The step is left to a person: a blank directive in it still
             # tells the owner where the personal data must go.
@@ -2239,6 +2454,8 @@ def build_job(
 
             entry["status"] = "skipped"
             entry["reason"] = "needs_person"
+            entry["why"] = route["reason"]
+            person_reasons[str(step.get("step"))] = route["reason"]
             steps_result.append(entry)
             continue
 
@@ -2327,11 +2544,34 @@ def build_job(
         built_steps.append(int(step.get("step") or len(built_steps) + 1))
         steps_result.append(entry)
 
+    # A routed step works on the lab's own output file: if no builder step
+    # made that file yet, the build makes an empty Word file for DeskDive.
+    for name in files:
+        if not is_docx(name) or name not in {
+            str(entry.get("file") or "")
+            for entry in steps_result
+            if entry.get("status") == "deskdive"
+        }:
+            continue
+
+        path = output / name
+
+        if not path.is_file():
+            from docx import Document
+
+            Document().save(str(path))
+
+        if name not in built_files:
+            built_files.append(name)
+
     payload = {
         "route": "python_builder",
         "files": built_files,
         "steps": steps_result,
         "built_steps": built_steps,
+        "deskdive_steps": deskdive_steps,
+        "deskdive_reasons": deskdive_reasons,
+        "person_reasons": person_reasons,
         "needs_fill": needs_fill,
         "blank_fields": blank_fields,
         "blank_fields_where": blank_fields_where,
