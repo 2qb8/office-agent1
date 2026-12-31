@@ -14,8 +14,8 @@ from PIL import Image
 from agent import auto_check, desk_agent, office_build
 from tests.test_auto_check import FakeBridge, FakeVisionLLM, write_job
 
-DOCX_NAME = "Лаб11 Фамилия студента № группы.docx"
-XLSX_NAME = "Лаб13 Фамилия студента № группы.xlsx"
+DOCX_NAME = "Лаб11.docx"
+XLSX_NAME = "Лаб13.xlsx"
 
 DOCX_VALUES = [
     "заполнить: Фамилия студента, № группы",
@@ -263,8 +263,20 @@ class DocxBuilderTests(unittest.TestCase):
         self.assertEqual(result["route"], "python_builder")
         self.assertEqual(result["files"], [DOCX_NAME])
         self.assertEqual(result["built_steps"], [1])
-        self.assertIn("Фамилия студента", result["needs_fill"])
-        self.assertIn("№ группы", result["needs_fill"])
+        # Personal placeholders become blank lines and blank-field records.
+        self.assertEqual(result["needs_fill"], [])
+        self.assertEqual(result["blank_fields"], ["ФИО", "группа"])
+        places = {
+            (item["field"], item["where"])
+            for item in result["blank_fields_where"]
+        }
+        self.assertIn(("ФИО", "страница 1 (титульный лист)"), places)
+        self.assertIn(("группа", "страница 1 (титульный лист)"), places)
+        self.assertIn(("ФИО", "верхний колонтитул"), places)
+        self.assertIn(("группа", "верхний колонтитул"), places)
+        self.assertTrue(
+            all(item["file"] == DOCX_NAME for item in result["blank_fields_where"])
+        )
         entry = result["steps"][0]
         self.assertEqual(entry["status"], "built")
         self.assertEqual(entry["notes"], [])
@@ -318,7 +330,15 @@ class DocxBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(sections[0].left_margin.cm, 3.0, places=1)
         self.assertAlmostEqual(sections[0].top_margin.cm, 2.0, places=1)
         self.assertTrue(sections[0].different_first_page_header_footer)
-        self.assertIn("Ф.И.О. студента, № группы", sections[0].header.paragraphs[0].text)
+        # The header stays blank for the student; no placeholder words anywhere.
+        self.assertEqual(sections[0].header.paragraphs[0].text, "")
+        body_text = " ".join(texts) + " " + " ".join(
+            paragraph.text
+            for section in sections
+            for paragraph in section.header.paragraphs
+        )
+        for word in ("Фамилия студента", "№ группы", "Ф.И.О.", "И. О. Фамилия"):
+            self.assertNotIn(word, body_text)
         self.assertEqual(
             str(sections[0].orientation).split(".")[-1].split(" ")[0], "PORTRAIT"
         )
@@ -474,7 +494,11 @@ class XlsxBuilderTests(unittest.TestCase):
             [XLSX_NAME],
         )
         self.assertEqual(entry["skipped"][0]["reason"], "output file name")
-        self.assertIn("Фамилия студента", result["needs_fill"])
+        self.assertEqual(result["needs_fill"], [])
+        self.assertEqual(result["blank_fields"], ["ФИО", "группа"])
+        places = {(item["field"], item["where"]) for item in result["blank_fields_where"]}
+        self.assertIn(("ФИО", "книга Excel (место не указано)"), places)
+        self.assertIn(("группа", "книга Excel (место не указано)"), places)
 
         workbook = load_workbook(str(job / "output" / XLSX_NAME))
         self.assertEqual(
@@ -685,7 +709,11 @@ class OfficeCheckTests(unittest.TestCase):
         self.assertIn("page orientation landscape", script)
         self.assertIn("list level 3 has «Материальные затраты»", script)
         self.assertIn("table 2x2 present", script)
-        self.assertIn("header has «Ф.И.О. студента, № группы»", script)
+        self.assertIn("header is blank (no personal placeholders)", script)
+        self.assertIn(
+            "no personal placeholders (Фамилия студента, № группы, Ф.И.О.) in the file ",
+            script,
+        )
         self.assertIn("picture present", script)
         self.assertIn("font Times New Roman used", script)
         self.assertIn("font size 12.0 pt used", script)
@@ -726,12 +754,25 @@ class OfficeCheckTests(unittest.TestCase):
             any("field TOC" in item for item in failed["failures"]), failed["failures"]
         )
 
-        def remove_header(doc) -> None:
-            doc.sections[0].header.paragraphs[0].text = ""
+        def put_placeholder_in_header(doc) -> None:
+            doc.sections[0].header.paragraphs[0].text = "Фамилия студента"
 
-        failed = save_with_change(remove_header)
+        failed = save_with_change(put_placeholder_in_header)
         self.assertTrue(
-            any("header has" in item for item in failed["failures"]),
+            any("personal placeholder left" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+        self.assertTrue(
+            any("header is blank" in item for item in failed["failures"]),
+            failed["failures"],
+        )
+
+        def put_placeholder_in_paragraph(doc) -> None:
+            doc.add_paragraph("Выполнил студент Фамилия студента, № группы")
+
+        failed = save_with_change(put_placeholder_in_paragraph)
+        self.assertTrue(
+            any("personal placeholder left" in item for item in failed["failures"]),
             failed["failures"],
         )
 
@@ -1072,11 +1113,28 @@ class DeskRoutingTests(unittest.TestCase):
                 self.assertEqual(report["build"]["route"], "python_builder")
                 self.assertEqual(report["report"]["status"], "done")
                 self.assertEqual(report["report"]["failures"], [])
-                self.assertIn("Фамилия студента", report["needs_fill"])
-                self.assertIn("№ группы", report["needs_fill"])
+                self.assertEqual(report["blank_fields"], ["ФИО", "группа"])
+                self.assertEqual(report["build"]["needs_fill"], [])
+                places = {
+                    (item["field"], item["where"])
+                    for item in report["blank_fields_where"]
+                }
+                if builder == "xlsx":
+                    self.assertIn(("ФИО", "книга Excel (место не указано)"), places)
+                else:
+                    self.assertIn(("ФИО", "верхний колонтитул"), places)
+                self.assertTrue(
+                    all(
+                        item["file"] == plan["output_files"][0]
+                        for item in report["blank_fields_where"]
+                    )
+                )
                 log = (job / "run.log").read_text(encoding="utf-8")
                 self.assertIn("Build: route=python_builder", log)
-                self.assertIn("NEEDS FILL: Фамилия студента", log)
+                self.assertIn("BLANK FIELDS: ФИО, группа", log)
+                self.assertIn(
+                    f"BLANK FIELD: ФИО — {plan['output_files'][0]}: ", log
+                )
                 self.assertIn("Report: status=done", log)
                 self.assertIn("Report figures: omitted", log)
 

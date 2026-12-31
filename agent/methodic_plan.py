@@ -152,7 +152,8 @@ WORD AND EXCEL VALUES (deliverable docx_report or xlsx_workbook)
   "межстрочный интервал: 1.5", "поле слева: 3 см", "поле сверху: 2 см",
   "ориентация: альбомная" (new section; "книжная" for portrait),
   "разрыв страницы", "оглавление: да",
-  "колонтитул: Ф.И.О. студента, № группы", "нижний колонтитул: текст",
+  "колонтитул: текст колонтитула", "колонтитул-пропуск: ФИО, группа",
+  "пропуск: ФИО", "пропуск: группа", "пропуск: курс", "нижний колонтитул: текст",
   "номера страниц: да", "номер на титуле: нет",
   "список 1: пункт; пункт" (numbered list level 1..3),
   "маркированный список: a; b", "таблица: a;b;c | d;e;f" (rows; cells),
@@ -167,7 +168,9 @@ WORD AND EXCEL VALUES (deliverable docx_report or xlsx_workbook)
   "перенос слов A1:C1", "выравнивание A1:C1: по центру", "заливка A1:C1: #FFFFCC",
   "диаграмма: гистограмма; данные B2:B6; категории A2:A6; заголовок Выручка",
   "вставить столбец: перед B", "вставить строку: перед 5",
-  "верхний колонтитул: текст", "нижний колонтитул: дата".
+  "верхний колонтитул: текст", "нижний колонтитул: дата",
+  "верхний колонтитул-пропуск: ФИО, группа", "пропуск: ФИО",
+  "пустая ячейка A1: ФИО".
   Charts: "гистограмма", "круговая", "график", "линейчатая", "с областями".
 - Insert a column or a row when the methodic says «вставить столбец» or
   «вставить строку». Use "вставить столбец: перед A" (or B, C ...) or
@@ -189,12 +192,22 @@ WORD AND EXCEL VALUES (deliverable docx_report or xlsx_workbook)
   as "абзац: текст". An unknown key before a colon is a rejected directive
   and the step fails.
 - Do not write code, macros or commands for Word/Excel; only these directives.
-- When the methodic says to save the file under the name
-  "Лаб№ Фамилия студента № группы", use the placeholder name
-  "Лаб<N> Фамилия студента № группы.docx" (or .xlsx), where <N> is the lab
-  number from the methodic title (Лаб 11 -> Лаб11 ...), in output_files. Add
-  the value "заполнить: Фамилия студента, № группы" to the step that creates
-  the file. Never invent a real student name or group.
+- Personal data is never written into the files: no student name, group or
+  course, and no placeholder words ("Фамилия студента", "№ группы",
+  "Ф.И.О. студента", "ФИО", "___курса, ____________ группы", "И. О. Фамилия",
+  underscores). Where the methodic shows such a line or a header with the
+  student's name and group, leave it blank: write the directive
+  "пропуск: ФИО" (or "пропуск: группа", "пропуск: курс", or several
+  comma-separated when they share one line) for a Word line, and
+  "колонтитул-пропуск: ФИО, группа" (Excel: "верхний колонтитул-пропуск:
+  ФИО, группа") for a header. The builder writes an empty line or an empty
+  header. In Excel a cell that stays blank is "пустая ячейка A1: ФИО".
+  Never put the placeholder words into "values" and never invent a real name
+  or group.
+- When the methodic says to save the file under a name with personal data
+  (for example "Лаб№ Фамилия студента № группы"), the output file name is
+  "Лаб<N>.docx" (or "Лаб<N>.xlsx") where <N> is the lab number from the
+  methodic title (Лаб 11 -> Лаб11.docx). No placeholders in file names.
 - For docx_report and xlsx_workbook output_files holds exactly that one final
   file. Do not list intermediate or old-version names the methodic mentions
   inside its tasks (for example file1.xls): the builder writes the single
@@ -861,7 +874,7 @@ def validate_plan(data: Any) -> dict[str, Any]:
             }
         )
 
-    return {
+    plan = {
         "title": title,
         "deliverable": deliverable,
         "tasks": tasks,
@@ -869,6 +882,12 @@ def validate_plan(data: Any) -> dict[str, Any]:
         "check_criteria": check_criteria,
         "steps": steps,
     }
+
+    # Office plans never carry personal placeholders: file names are clean
+    # (Лаб11.docx) and placeholder lines become blank-line directives.
+    from agent import office_build
+
+    return office_build.sanitize_plan(plan)
 
 
 def _reject_constant(name: str) -> Any:

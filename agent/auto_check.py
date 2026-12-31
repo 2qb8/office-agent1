@@ -94,6 +94,7 @@ OFFICE_CRITERION_KINDS = (
     ("оглавлен", "doc_field"),
     ("содержани", "doc_field"),
     ("колонтитул", "doc_header"),
+    ("колонтитул", "doc_blank_header"),
     ("номер страниц", "doc_field"),
     ("номера страниц", "doc_field"),
     ("номер", "doc_field"),
@@ -420,9 +421,19 @@ def _docx_checks(file: str, parsed: dict[str, Any]) -> list[dict[str, Any]]:
     elif op == "page_numbers":
         checks.append(_fact("doc_field", file, field="PAGE"))
     elif op == "header":
-        checks.append(_fact("doc_header", file, text=parsed["text"]))
+        if office_build.placeholder_fields(parsed["text"]):
+            checks.append(_fact("doc_blank_header", file))
+        else:
+            checks.append(_fact("doc_header", file, text=parsed["text"]))
     elif op == "footer":
-        checks.append(_fact("doc_footer", file, text=parsed["text"]))
+        if office_build.placeholder_fields(parsed["text"]):
+            checks.append(_fact("doc_blank_footer", file))
+        else:
+            checks.append(_fact("doc_footer", file, text=parsed["text"]))
+    elif op == "blank_header":
+        checks.append(_fact("doc_blank_header", file))
+    elif op == "blank_footer":
+        checks.append(_fact("doc_blank_footer", file))
     elif op == "first_page_diff":
         checks.append(_fact("doc_first_page", file))
     elif op == "font":
@@ -507,9 +518,19 @@ def _xlsx_checks(
         chart = "bar" if parsed["chart"] == "bar_h" else parsed["chart"]
         checks.append(_fact("xlsx_chart", file, chart=chart, title=parsed.get("title")))
     elif op == "header":
-        checks.append(_fact("xlsx_header", file, sheet=sheet, text=parsed["text"]))
+        if office_build.placeholder_fields(parsed["text"]):
+            checks.append(_fact("xlsx_blank_header", file, sheet=sheet))
+        else:
+            checks.append(_fact("xlsx_header", file, sheet=sheet, text=parsed["text"]))
     elif op == "footer":
-        checks.append(_fact("xlsx_footer", file, sheet=sheet, text=parsed["text"]))
+        if office_build.placeholder_fields(parsed["text"]):
+            checks.append(_fact("xlsx_blank_footer", file, sheet=sheet))
+        else:
+            checks.append(_fact("xlsx_footer", file, sheet=sheet, text=parsed["text"]))
+    elif op == "blank_header":
+        checks.append(_fact("xlsx_blank_header", file, sheet=sheet))
+    elif op == "blank_footer":
+        checks.append(_fact("xlsx_blank_footer", file, sheet=sheet))
 
     return checks
 
@@ -637,6 +658,11 @@ def _office_facts(
             else:
                 checks += _xlsx_checks(target, parsed, sheet_state)
 
+    # The file and its name must never bring a personal placeholder back.
+    for target in targets:
+        kind = "doc_no_personal" if office_build.is_docx(target) else "xlsx_no_personal"
+        checks.append(_fact(kind, target))
+
     return checks
 
 
@@ -720,6 +746,7 @@ def build_facts(
 ) -> dict[str, Any]:
     """Turn a plan (and the methodic text) into the facts the check uses."""
 
+    plan = office_build.sanitize_plan(plan)
     files = _plan_files(plan)
 
     if not files:
@@ -863,6 +890,12 @@ def _check_name(check: dict[str, Any]) -> str:
         return f"{prefix}header has «{check['text']}»"
     if kind == "doc_footer":
         return f"{prefix}footer has «{check['text']}»"
+    if kind == "doc_blank_header":
+        return f"{prefix}header is blank (no personal placeholders)"
+    if kind == "doc_blank_footer":
+        return f"{prefix}footer is blank (no personal placeholders)"
+    if kind == "doc_no_personal":
+        return f"{prefix}no personal placeholders (Фамилия студента, № группы, Ф.И.О.) in the file or its name"
     if kind == "doc_first_page":
         return f"{prefix}title page has no header/footer"
     if kind == "doc_list":
@@ -918,6 +951,12 @@ def _check_name(check: dict[str, Any]) -> str:
         return f"{prefix}{where}header has «{check['text']}»"
     if kind == "xlsx_footer":
         return f"{prefix}{where}footer has «{check['text']}»"
+    if kind == "xlsx_blank_header":
+        return f"{prefix}{where}header is blank (no personal placeholders)"
+    if kind == "xlsx_blank_footer":
+        return f"{prefix}{where}footer is blank (no personal placeholders)"
+    if kind == "xlsx_no_personal":
+        return f"{prefix}no personal placeholders (Фамилия студента, № группы, Ф.И.О.) in the workbook or its name"
 
     raise ValueError(f"unknown check kind: {kind}")
 
@@ -946,6 +985,25 @@ CHECKS = __CHECKS__
 CRITERIA = __CRITERIA__
 NEEDS_PERSON = __NEEDS_PERSON__
 PLACEHOLDERS = ("TODO", "TBD", "FIXME", "XXX", "{{", "}}", "заполнить", "ЗАПОЛНИТЬ")
+PERSONAL_FIELDS = (
+    ("ФИО", re.compile(r"фамили\\w*\\s+(?:и\\s+имя\\s+)?студент|ф\\.\\s*и\\.\\s*о|(?<![а-яёa-z])фио(?![а-яёa-z])|и\\.\\s*о\\.\\s*фамили\\w*|фамилия\\s+и\\.\\s*о", re.IGNORECASE)),
+    ("группа", re.compile(r"(?:№|номер)\\s*групп|_+\\s*групп|групп\\w*\\s*_+", re.IGNORECASE)),
+    ("курс", re.compile(r"_+\\s*курс", re.IGNORECASE)),
+)
+
+
+def personal_placeholders(text):
+    raw = str(text or "")
+    found = []
+
+    for name, pattern in PERSONAL_FIELDS:
+        if pattern.search(raw) and name not in found:
+            found.append(name)
+
+    if not found and re.search(r"_{3,}", raw):
+        found.append("данные")
+
+    return found
 VOID_TAGS = {
     "area", "base", "br", "col", "embed", "frame", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
@@ -1517,6 +1575,27 @@ def evaluate_office(check, records):
 
             return False, "footer text not found"
 
+        if kind == "doc_blank_header":
+            if all(not doc["header"] for doc in docs):
+                return True, ""
+
+            return False, "header is not blank"
+
+        if kind == "doc_blank_footer":
+            if all(not doc["footer"] for doc in docs):
+                return True, ""
+
+            return False, "footer is not blank"
+
+        if kind == "doc_no_personal":
+            haystack = " ".join([str(file or "")] + [doc["text"] for doc in docs])
+            found = personal_placeholders(haystack)
+
+            if found:
+                return False, "personal placeholder left: " + ", ".join(found)
+
+            return True, ""
+
         if kind == "doc_first_page":
             if any(doc["different_first"] for doc in docs):
                 return True, ""
@@ -1606,10 +1685,44 @@ def evaluate_office(check, records):
 
             return False, "no chart of this type" + (" and title" if title else "")
 
+        if kind == "xlsx_no_personal":
+            parts = [str(file or "")]
+
+            for book in books:
+                parts.extend(str(name) for name in book["sheets"].keys())
+
+                for view in book["sheets"].values():
+                    parts.append(str(view.get("header") or ""))
+                    parts.append(str(view.get("footer") or ""))
+
+                    for cell in view["cells"].values():
+                        value = cell.get("value")
+
+                        if value is not None:
+                            parts.append(str(value))
+
+                for chart in book["charts"]:
+                    parts.append(str(chart.get("title") or ""))
+
+            found = personal_placeholders(" ".join(parts))
+
+            if found:
+                return False, "personal placeholder left: " + ", ".join(found)
+
+            return True, ""
+
         views = _sheet_views(books, sheet)
 
         if not views:
             return False, "sheet not found"
+
+        if kind in ("xlsx_blank_header", "xlsx_blank_footer"):
+            key = "header" if kind == "xlsx_blank_header" else "footer"
+
+            if any(not view[key] for view in views):
+                return True, ""
+
+            return False, key + " is not blank"
 
         if kind in ("xlsx_header", "xlsx_footer"):
             key = "header" if kind == "xlsx_header" else "footer"

@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
 from docx import Document  # noqa: E402
 from PIL import Image, ImageChops  # noqa: E402
 
-from agent import docbuild, report_engine  # noqa: E402
+from agent import docbuild, office_build, report_engine  # noqa: E402
 from tools.report import PLACEHOLDERS, ReportTool  # noqa: E402
 
 SECTIONS = [
@@ -527,11 +527,30 @@ def check_report(spec: dict[str, Any], output_path: Path) -> list[str]:
         if "".join(listing["lines"]) != source:
             failures.append(f"listing differs from its source: {Path(listing['path']).name}")
 
-    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    chunks = [paragraph.text for paragraph in document.paragraphs]
+
+    for table in document.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                chunks.append(cell.text)
+
+    for section in document.sections:
+        chunks.extend(paragraph.text for paragraph in section.header.paragraphs)
+        chunks.extend(paragraph.text for paragraph in section.footer.paragraphs)
+
+    text = "\n".join(chunks)
 
     for placeholder in PLACEHOLDERS:
         if placeholder in text:
             failures.append(f"placeholder left in the text: {placeholder}")
+
+    blank_names = office_build.placeholder_fields(text)
+
+    if blank_names:
+        failures.append(
+            "personal placeholder left in the report text: "
+            + ", ".join(blank_names)
+        )
 
     return failures
 

@@ -20,7 +20,9 @@ Word:
     ориентация: альбомная
     разрыв страницы
     оглавление: да
-    колонтитул: Ф.И.О. студента, № группы
+    колонтитул: текст колонтитула
+    колонтитул-пропуск: ФИО, группа
+    пропуск: ФИО
     нижний колонтитул: текст
     номера страниц: да
     номер на титуле: нет
@@ -30,7 +32,11 @@ Word:
     рисунок: имя.png
     подпись: текст
     источник: текст
-    заполнить: Фамилия студента, № группы
+
+Personal data (name, group, course) is never written into the file: the
+"пропуск" directives write an empty line (or an empty header) and record the
+blank field in ``blank_fields``. Old placeholder values are converted to
+these directives before they are applied.
 
 Excel:
     лист: Типы данных
@@ -51,6 +57,9 @@ Excel:
     диаграмма: гистограмма; данные B2:B6; категории A2:A6; заголовок Выручка
     верхний колонтитул: текст
     нижний колонтитул: текст
+    верхний колонтитул-пропуск: ФИО, группа
+    пропуск: ФИО
+    пустая ячейка A1: ФИО
 
 A value that is not a directive is still used: in Word it becomes a normal
 paragraph; in Excel it is recorded as ignored. Values equal to an output
@@ -106,7 +115,276 @@ CHART_TYPES = {
 }
 FILL_WORDS = ("фамилия", "группы", "фио")
 
-KEY_RE = re.compile(r"^\s*([A-Za-zА-Яа-яЁё0-9 .]+?)\s*:\s*(.*)$", re.DOTALL)
+# Personal placeholders: words a student name, group or course would replace.
+# A bare table column «Фамилия» or «группа» in normal text is not one.
+PLACEHOLDER_TOKEN_RE = re.compile(
+    r"фамили\w*\s+(?:и\s+имя\s+)?студент\w*"
+    r"|ф\.\s*и\.\s*о\.?(?:\s+студент\w*)?"
+    r"|и\.\s*о\.\s*фамили\w*"
+    r"|фамилия\s+и\.\s*о\.?"
+    r"|(?<![а-яёa-z])фио(?![а-яёa-z])"
+    r"|№\s*групп\w*"
+    r"|номер\s+групп\w*"
+    r"|_+\s*курс\w*"
+    r"|_+\s*групп\w*"
+    r"|_{3,}",
+    re.IGNORECASE,
+)
+FIO_RE = re.compile(
+    r"фамили\w*\s+(?:и\s+имя\s+)?студент"
+    r"|ф\.\s*и\.\s*о"
+    r"|(?<![а-яёa-z])фио(?![а-яёa-z])"
+    r"|и\.\s*о\.\s*фамили\w*"
+    r"|фамилия\s+и\.\s*о",
+    re.IGNORECASE,
+)
+GROUP_RE = re.compile(r"(?:№|номер)\s*групп|_+\s*групп|групп\w*\s*_+", re.IGNORECASE)
+COURSE_RE = re.compile(r"_+\s*курс", re.IGNORECASE)
+FIELD_ALIASES = {
+    "фио": "ФИО",
+    "ф.и.о": "ФИО",
+    "фамилия": "ФИО",
+    "имя": "ФИО",
+    "группа": "группа",
+    "группы": "группа",
+    "курс": "курс",
+}
+
+
+def placeholder_fields(text: str) -> list[str]:
+    """Blank-field names in a text that is a personal placeholder."""
+
+    raw = str(text or "")
+
+    if not raw.strip():
+        return []
+
+    fields: list[str] = []
+
+    if FIO_RE.search(raw):
+        fields.append("ФИО")
+
+    if GROUP_RE.search(raw):
+        fields.append("группа")
+
+    if COURSE_RE.search(raw):
+        fields.append("курс")
+
+    if not fields and re.search(r"_{3,}", raw):
+        # A generic underscore line: name it by its label (Оценка____) or
+        # by its content (____20____ г. is a date).
+        label = raw.split("_")[0].strip(" .,;:-«»\"'")
+
+        if label and len(label) <= 30 and re.search(r"[А-Яа-яЁёA-Za-z]", label):
+            fields.append(label.lower())
+        elif re.search(r"\b20\d{2}\b|г\.", raw):
+            fields.append("дата")
+        else:
+            fields.append("данные")
+
+    return fields
+
+
+def parse_fields(body: str) -> list[str]:
+    """Field names of a «пропуск: ФИО, группа» directive."""
+
+    fields: list[str] = []
+
+    for part in re.split(r"[,;/]", str(body or "")):
+        word = part.strip()
+
+        if not word:
+            continue
+
+        name = FIELD_ALIASES.get(word.lower())
+
+        if name is None:
+            found = placeholder_fields(word)
+            name = found[0] if found else word
+
+        if name not in fields:
+            fields.append(name)
+
+    return fields
+
+
+def clean_file_name(name: str) -> str:
+    """Output file name without personal placeholders (Лаб11.docx)."""
+
+    text = str(name)
+
+    if not placeholder_fields(text):
+        return text
+
+    head, dot, ext = text.rpartition(".")
+    stem = head if dot else text
+    cleaned = PLACEHOLDER_TOKEN_RE.sub(" ", stem)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned).strip(" .,;:_-")
+
+    if not cleaned:
+        cleaned = "работа"
+
+    return cleaned + ("." + ext if dot else "")
+
+
+def _scrub_placeholders(text: str, replacement: str = "") -> str:
+    cleaned = PLACEHOLDER_TOKEN_RE.sub(replacement, str(text))
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)
+    return cleaned.strip(" ,;:-")
+
+
+FILE_MENTION_RE = re.compile(
+    r"[A-Za-zА-Яа-яЁё0-9_№ .-]+\.(?:docx|xlsx|xlsm)", re.IGNORECASE
+)
+
+
+def clean_mentions(text: str) -> str:
+    """Text with placeholder file names cleaned and other placeholders named."""
+
+    raw = str(text)
+
+    if not placeholder_fields(raw):
+        return raw
+
+    cleaned = FILE_MENTION_RE.sub(
+        lambda match: (
+            clean_file_name(match.group(0))
+            if placeholder_fields(match.group(0))
+            else match.group(0)
+        ),
+        raw,
+    )
+
+    if placeholder_fields(cleaned):
+        cleaned = _scrub_placeholders(cleaned, "имя и группа")
+
+    return cleaned
+
+
+def sanitize_value(value: str) -> str:
+    """A plan value with personal placeholders turned into blank directives."""
+
+    text = str(value)
+
+    if FILE_MENTION_RE.fullmatch(text.strip()) and placeholder_fields(text):
+        return clean_file_name(text.strip())
+
+    split = _split_key(text)
+
+    if split is not None:
+        key0 = split[0]
+
+        # Already a blank directive: keep it as it is (sanitize runs twice).
+        if key0 in {
+            "пропуск",
+            "пустая строка",
+            "пусто",
+            "пропуск строки",
+            "колонтитул-пропуск",
+            "верхний колонтитул-пропуск",
+            "пустой колонтитул",
+            "нижний колонтитул-пропуск",
+            "пустой нижний колонтитул",
+        } or re.fullmatch(r"пустая ячейка\s+[a-z]{1,3}\d{1,7}", key0):
+            return text
+
+    fields = placeholder_fields(text)
+
+    if not fields:
+        return text
+
+    names = ", ".join(fields)
+
+    if split is None:
+        return "пропуск: " + names
+
+    key, _body = split
+
+    if key in {
+        "колонтитул",
+        "верхний колонтитул",
+        "колонтитул-пропуск",
+        "верхний колонтитул-пропуск",
+        "пустой колонтитул",
+    }:
+        return "колонтитул-пропуск: " + names
+
+    if key in {
+        "нижний колонтитул",
+        "нижний колонтитул-пропуск",
+        "пустой нижний колонтитул",
+    }:
+        return "нижний колонтитул-пропуск: " + names
+
+    cell = re.fullmatch(r"(?:ячейка|пустая ячейка)\s+([A-Za-z]{1,3}\d{1,7})", key)
+
+    if cell:
+        return f"пустая ячейка {cell.group(1).upper()}: " + names
+
+    # титул, абзац, заголовок, список, заполнить, таблица ...
+    return "пропуск: " + names
+
+
+def sanitize_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    """A plan copy where personal placeholders become blank directives.
+
+    Output file names lose the placeholders (Лаб11 Фамилия студента № группы.docx
+    -> Лаб11.docx), step values and criteria never carry placeholder words.
+    """
+
+    if not isinstance(plan, dict):
+        return plan
+
+    deliverable = str(plan.get("deliverable") or "")
+
+    if deliverable not in {"docx_report", "xlsx_workbook"}:
+        return plan
+
+    result = copy.deepcopy(plan)
+    names = result.get("output_files")
+
+    if isinstance(names, list):
+        result["output_files"] = [clean_file_name(str(name)) for name in names]
+
+    if isinstance(result.get("tasks"), list):
+        result["tasks"] = [clean_mentions(str(item)) for item in result["tasks"]]
+
+    criteria = result.get("check_criteria")
+
+    if isinstance(criteria, list):
+        cleaned_criteria = []
+
+        for item in criteria:
+            text = str(item)
+
+            if placeholder_fields(text):
+                if re.search(r"[«\"'][^«»\"']*[»\"']", text):
+                    text = re.sub(
+                        r"[«\"'][^«»\"']*[»\"']", "«имя и группа»", text
+                    )
+                else:
+                    text = _scrub_placeholders(text, "имя и группа")
+
+            cleaned_criteria.append(text)
+
+        result["check_criteria"] = cleaned_criteria
+
+    for step in result.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+
+        for key in ("action", "details"):
+            if isinstance(step.get(key), str):
+                step[key] = clean_mentions(step[key])
+
+        if isinstance(step.get("values"), list):
+            step["values"] = [sanitize_value(str(value)) for value in step["values"]]
+
+    return result
+
+KEY_RE = re.compile(r"^\s*([A-Za-zА-Яа-яЁё0-9 .-]+?)\s*:\s*(.*)$", re.DOTALL)
 RANGE_RE = re.compile(r"^([A-Z]{1,3})(\d{1,7})(?::([A-Z]{1,3})(\d{1,7}))?$")
 COLS_RE = re.compile(r"^([A-Z]{1,3})(?::([A-Z]{1,3}))?$")
 # Range directives carry a colon inside the address (A1:C1), so they are
@@ -344,6 +622,15 @@ def parse_docx_value(value: str) -> dict[str, Any] | None:
 
     if key in {"источник", "литература"}:
         return {"op": "source", "text": body} if body else None
+
+    if key in {"пропуск", "пустая строка", "пусто", "пропуск строки"}:
+        return {"op": "blank", "fields": parse_fields(body)}
+
+    if key in {"колонтитул-пропуск", "верхний колонтитул-пропуск", "пустой колонтитул"}:
+        return {"op": "blank_header", "fields": parse_fields(body)}
+
+    if key in {"нижний колонтитул-пропуск", "пустой нижний колонтитул"}:
+        return {"op": "blank_footer", "fields": parse_fields(body)}
 
     if key in {"заполнить", "нужен человек"}:
         return {"op": "needs_fill", "text": body} if body else None
@@ -623,6 +910,24 @@ def parse_xlsx_value(value: str) -> dict[str, Any] | None:
     if key == "нижний колонтитул":
         return {"op": "footer", "text": body} if body else None
 
+    if key in {"пропуск", "пустая строка", "пусто", "пропуск строки"}:
+        return {"op": "blank", "fields": parse_fields(body)}
+
+    if key in {"колонтитул-пропуск", "верхний колонтитул-пропуск", "пустой колонтитул"}:
+        return {"op": "blank_header", "fields": parse_fields(body)}
+
+    if key in {"нижний колонтитул-пропуск", "пустой нижний колонтитул"}:
+        return {"op": "blank_footer", "fields": parse_fields(body)}
+
+    match = re.fullmatch(r"пустая ячейка\s+([A-Za-z]{1,3}\d{1,7})", key)
+
+    if match:
+        return {
+            "op": "blank_cell",
+            "range": match.group(1).upper(),
+            "fields": parse_fields(body),
+        }
+
     if key in {"заполнить", "нужен человек"}:
         return {"op": "needs_fill", "text": body} if body else None
 
@@ -767,21 +1072,6 @@ def step_target(
     return None
 
 
-def needs_fill_for(name: str) -> list[str]:
-    """What a person must fill in because the student name is unknown."""
-
-    low = name.lower()
-    missing: list[str] = []
-
-    if "фамилия" in low or "фио" in low:
-        missing.append("Фамилия студента")
-
-    if "группы" in low:
-        missing.append("№ группы")
-
-    return missing
-
-
 # ----------------------------------------------------------------------
 # Word builder
 # ----------------------------------------------------------------------
@@ -919,6 +1209,7 @@ def docx_apply(
     skipped: list[dict[str, str]] = []
     notes: list[str] = []
     needs_fill: list[str] = []
+    blank_fields: list[dict[str, str]] = []
     state: dict[str, Any] = {
         "has_content": any(p.text.strip() for p in doc.paragraphs)
         or bool(doc.tables),
@@ -926,7 +1217,18 @@ def docx_apply(
         "font": None,
         "size": None,
         "landscape": None,
+        "page": 1,
     }
+
+    def where_now() -> str:
+        if state["page"] <= 1:
+            return "страница 1 (титульный лист)"
+
+        return f"страница {state['page']}"
+
+    def add_blanks(fields: list[str], where: str) -> None:
+        for field in fields:
+            blank_fields.append({"field": field, "where": where})
     align_map = {
         "center": WD_ALIGN_PARAGRAPH.CENTER,
         "left": WD_ALIGN_PARAGRAPH.LEFT,
@@ -976,9 +1278,78 @@ def docx_apply(
 
         op = parsed["op"]
 
+        # A placeholder that slipped past sanitize_plan still never reaches
+        # the file: it becomes an empty line and a recorded blank field.
+        if op in {
+            "title_line",
+            "paragraph",
+            "bold",
+            "italic",
+            "bold_italic",
+            "caption",
+            "source",
+            "heading",
+        } and placeholder_fields(parsed.get("text", "")):
+            parsed = dict(parsed)
+            add_blanks(placeholder_fields(parsed["text"]), where_now())
+            parsed["text"] = ""
+        elif op in {"list", "bullets", "numbered"}:
+            items = []
+
+            for item in parsed.get("items") or []:
+                found = placeholder_fields(item)
+
+                if found:
+                    add_blanks(found, where_now())
+                    items.append("")
+                else:
+                    items.append(item)
+
+            parsed = dict(parsed)
+            parsed["items"] = items
+        elif op == "table":
+            rows = []
+
+            for row in parsed.get("rows") or []:
+                cells = []
+
+                for cell in row:
+                    found = placeholder_fields(cell)
+
+                    if found:
+                        add_blanks(found, where_now())
+                        cells.append("")
+                    else:
+                        cells.append(cell)
+
+                rows.append(cells)
+
+            parsed = dict(parsed)
+            parsed["rows"] = rows
+
         try:
             if op == "needs_fill":
-                needs_fill.append(parsed["text"])
+                found = placeholder_fields(parsed["text"])
+
+                if found:
+                    new_paragraph("")
+                    add_blanks(found, where_now())
+                else:
+                    needs_fill.append(parsed["text"])
+            elif op in {"blank", "blank_header", "blank_footer"}:
+                found = parsed.get("fields") or []
+
+                if op == "blank":
+                    new_paragraph("")
+                    add_blanks(found, where_now())
+                elif op == "blank_header":
+                    header = doc.sections[-1].header
+                    header.paragraphs[0].text = ""
+                    add_blanks(found, "верхний колонтитул")
+                else:
+                    footer = doc.sections[-1].footer
+                    footer.paragraphs[0].text = ""
+                    add_blanks(found, "нижний колонтитул")
             elif op == "heading":
                 paragraph = new_paragraph(parsed["text"], f"Heading {parsed['level']}")
                 state["has_content"] = True
@@ -1048,6 +1419,7 @@ def docx_apply(
 
                 if state["has_content"]:
                     section = doc.add_section(WD_SECTION.NEW_PAGE)
+                    state["page"] += 1
 
                 width, height = section.page_width, section.page_height
 
@@ -1065,6 +1437,7 @@ def docx_apply(
                 paragraph = new_paragraph()
                 paragraph.add_run().add_break(WD_BREAK.PAGE)
                 state["has_content"] = True
+                state["page"] += 1
             elif op == "toc":
                 paragraph = new_paragraph()
                 _add_field(
@@ -1075,10 +1448,22 @@ def docx_apply(
                 state["has_content"] = True
             elif op == "header":
                 header = doc.sections[-1].header
-                header.paragraphs[0].text = parsed["text"]
+                found = placeholder_fields(parsed["text"])
+
+                if found:
+                    header.paragraphs[0].text = ""
+                    add_blanks(found, "верхний колонтитул")
+                else:
+                    header.paragraphs[0].text = parsed["text"]
             elif op == "footer":
                 footer = doc.sections[-1].footer
-                footer.paragraphs[0].text = parsed["text"]
+                found = placeholder_fields(parsed["text"])
+
+                if found:
+                    footer.paragraphs[0].text = ""
+                    add_blanks(found, "нижний колонтитул")
+                else:
+                    footer.paragraphs[0].text = parsed["text"]
             elif op == "page_numbers":
                 footer = doc.sections[-1].footer
 
@@ -1164,6 +1549,7 @@ def docx_apply(
         "skipped": skipped,
         "notes": notes,
         "needs_fill": needs_fill,
+        "blank_fields": blank_fields,
     }
 
 
@@ -1431,6 +1817,7 @@ def xlsx_apply(
     skipped: list[dict[str, str]] = []
     notes: list[str] = []
     needs_fill: list[str] = []
+    blank_fields: list[dict[str, str]] = []
     state: dict[str, Any] = {
         "sheet": None,
         "first": wb.active,
@@ -1439,6 +1826,15 @@ def xlsx_apply(
         "chart_sheets": [],
     }
     thin = Side(style="thin")
+
+    def add_blanks(fields: list[str], where: str) -> None:
+        for field in fields:
+            blank_fields.append({"field": field, "where": where})
+
+    def sheet_where(extra: str = "") -> str:
+        ws = state.get("sheet") or state["first"]
+        base = f"лист «{ws.title}»"
+        return base + (f", {extra}" if extra else "")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     def default_sheet() -> Any:
@@ -1507,7 +1903,33 @@ def xlsx_apply(
 
         try:
             if op == "needs_fill":
-                needs_fill.append(parsed["text"])
+                found = placeholder_fields(parsed["text"])
+
+                if found:
+                    add_blanks(found, "книга Excel (место не указано)")
+                else:
+                    needs_fill.append(parsed["text"])
+            elif op == "blank":
+                add_blanks(
+                    parsed.get("fields") or [], "книга Excel (место не указано)"
+                )
+            elif op == "blank_cell":
+                ws = default_sheet()
+                state["first_touched"] = True
+                ws[parsed["range"]] = None
+                add_blanks(
+                    parsed.get("fields") or [],
+                    sheet_where("ячейка " + str(parsed["range"])),
+                )
+            elif op in {"blank_header", "blank_footer"}:
+                ws = default_sheet()
+
+                if op == "blank_header":
+                    ws.oddHeader.center.text = ""
+                    add_blanks(parsed.get("fields") or [], "верхний колонтитул")
+                else:
+                    ws.oddFooter.center.text = ""
+                    add_blanks(parsed.get("fields") or [], "нижний колонтитул")
             elif op == "sheet":
                 select_sheet(parsed["name"])
                 applied.append(value)
@@ -1563,7 +1985,16 @@ def xlsx_apply(
                 ws = default_sheet()
 
                 if op == "cell":
-                    ws[parsed["address"]] = parsed["text"]
+                    found = placeholder_fields(parsed["text"])
+
+                    if found:
+                        ws[parsed["address"]] = None
+                        add_blanks(
+                            found,
+                            sheet_where("ячейка " + str(parsed["address"])),
+                        )
+                    else:
+                        ws[parsed["address"]] = parsed["text"]
                 elif op == "number":
                     ws[parsed["address"]] = parsed["value"]
                 elif op == "formula":
@@ -1634,14 +2065,26 @@ def xlsx_apply(
                     state["first_touched"] = True
                     _shift_sheet_rows(ws, int(parsed["row"]))
                 elif op == "header":
-                    ws.oddHeader.center.text = parsed["text"]
+                    found = placeholder_fields(parsed["text"])
+
+                    if found:
+                        ws.oddHeader.center.text = ""
+                        add_blanks(found, "верхний колонтитул")
+                    else:
+                        ws.oddHeader.center.text = parsed["text"]
                 elif op == "footer":
                     footer_text = parsed["text"]
+                    found = placeholder_fields(footer_text)
 
-                    if footer_text.strip().lower() in {"дата", "текущая дата", "date"}:
+                    if found:
+                        ws.oddFooter.center.text = ""
+                        add_blanks(found, "нижний колонтитул")
+                        footer_text = ""
+                    elif footer_text.strip().lower() in {"дата", "текущая дата", "date"}:
                         footer_text = "&D"
 
-                    ws.oddFooter.center.text = footer_text
+                    if footer_text:
+                        ws.oddFooter.center.text = footer_text
                 else:
                     skipped.append({"value": value, "reason": "unknown Excel directive"})
                     continue
@@ -1672,6 +2115,7 @@ def xlsx_apply(
         "skipped": skipped,
         "notes": notes,
         "needs_fill": needs_fill,
+        "blank_fields": blank_fields,
     }
 
 
@@ -1715,6 +2159,8 @@ def build_job(
     if not isinstance(plan, dict):
         raise ValueError("plan.json must hold a JSON object")
 
+    # Personal placeholders become blank lines and blank-field records.
+    plan = sanitize_plan(plan)
     files = [str(name) for name in plan.get("output_files") or []]
     deliverable = str(plan.get("deliverable") or "")
     output = job / "output"
@@ -1723,6 +2169,8 @@ def build_job(
     steps_result: list[dict[str, Any]] = []
     built_steps: list[int] = []
     needs_fill: list[str] = []
+    blank_fields: list[str] = []
+    blank_fields_where: list[dict[str, str]] = []
     built_files: list[str] = []
 
     # A build starts from a clean file: a rebuild must not append the same
@@ -1754,11 +2202,41 @@ def build_job(
         }
         values = [str(value) for value in step.get("values") or []]
 
-        for item in needs_fill_for(target):
-            if item not in needs_fill:
-                needs_fill.append(item)
+        def record_blanks(fields: list[str], where: str) -> None:
+            for field in fields:
+                if field and field not in blank_fields:
+                    blank_fields.append(field)
+
+                place = {"file": target, "field": field, "where": where}
+
+                if field and place not in blank_fields_where:
+                    blank_fields_where.append(place)
 
         if step.get("needs_person"):
+            # The step is left to a person: a blank directive in it still
+            # tells the owner where the personal data must go.
+            for value in values:
+                parsed = parse_value(value, target)
+
+                if not parsed or parsed.get("op") not in {
+                    "blank",
+                    "blank_header",
+                    "blank_footer",
+                    "blank_cell",
+                }:
+                    continue
+
+                spot = {
+                    "blank": "пустая строка",
+                    "blank_header": "верхний колонтитул",
+                    "blank_footer": "нижний колонтитул",
+                    "blank_cell": "ячейка " + str(parsed.get("range") or ""),
+                }[parsed["op"]]
+                record_blanks(
+                    parsed.get("fields") or [],
+                    f"шаг {step.get('step', '?')} (оставлен человеку): {spot}",
+                )
+
             entry["status"] = "skipped"
             entry["reason"] = "needs_person"
             steps_result.append(entry)
@@ -1830,6 +2308,11 @@ def build_job(
             if item not in needs_fill:
                 needs_fill.append(item)
 
+        for item in result.get("blank_fields") or []:
+            record_blanks(
+                [str(item.get("field") or "")], str(item.get("where") or "")
+            )
+
         if rejected:
             # A value that did not parse means the step is not built as asked.
             entry["status"] = "failed"
@@ -1850,6 +2333,8 @@ def build_job(
         "steps": steps_result,
         "built_steps": built_steps,
         "needs_fill": needs_fill,
+        "blank_fields": blank_fields,
+        "blank_fields_where": blank_fields_where,
     }
     (job / report_name).write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",

@@ -946,6 +946,10 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             "build": payload.get("build"),
             "report": payload.get("report"),
             "needs_fill": (payload.get("build") or {}).get("needs_fill") or [],
+            "blank_fields": (payload.get("build") or {}).get("blank_fields") or [],
+            "blank_fields_where": (payload.get("build") or {})
+            .get("blank_fields_where")
+            or [],
         }
     )
 
@@ -1093,6 +1097,17 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
 
         for item in build_info.get("needs_fill") or []:
             lines.append(f"NEEDS FILL: {item}")
+
+        if build_info.get("blank_fields"):
+            lines.append(
+                "BLANK FIELDS: " + ", ".join(build_info["blank_fields"])
+            )
+
+        for item in build_info.get("blank_fields_where") or []:
+            lines.append(
+                f"BLANK FIELD: {item.get('field')} — {item.get('file')}: "
+                f"{item.get('where')}"
+            )
 
     report_info = payload.get("report")
 
@@ -1275,6 +1290,17 @@ def _run_build_phase(
     if not isinstance(plan, dict):
         return None
 
+    # Personal placeholders never stay in the plan: clean names (Лаб11.docx),
+    # blank-line directives instead of the placeholder words.
+    clean_plan = office_build.sanitize_plan(plan)
+
+    if clean_plan != plan:
+        plan = clean_plan
+        plan_path.write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
     files = [str(name) for name in plan.get("output_files") or []]
     deliverable = str(plan.get("deliverable") or "")
     office_steps = [
@@ -1296,6 +1322,8 @@ def _run_build_phase(
             "steps": [],
             "built_steps": [],
             "needs_fill": [],
+            "blank_fields": [],
+            "blank_fields_where": [],
             "error": str(exc),
         }
         payload["history"].append(

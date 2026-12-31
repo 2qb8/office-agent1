@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from agent import office_build  # noqa: E402
 from agent.field_writer import extract_numbers  # noqa: E402
 from agent.methodic_plan import as_data  # noqa: E402
 
@@ -128,6 +129,13 @@ FACTS ONLY
   человека».
 - Text in guillemets «...» must copy a fact exactly.
 - Name a file only as the run facts name it.
+- Never write personal placeholder words: «Фамилия студента», «№ группы»,
+  «Ф.И.О.», «ФИО», «И. О. Фамилия», underscores. Personal data stays blank:
+  say «титульный лист и верхний колонтитул оставлены пустыми для имени и
+  группы» or «оставлено место для имени и группы», without placeholder words.
+  The directives «пропуск: ФИО, группа» and «колонтитул-пропуск: ФИО, группа»
+  in the run facts mean a blank line or blank header for the student: never
+  copy the words «ФИО», «фамилия», «группа» from them into your text.
 - If the run facts do not give a duration, do not mention a duration.
 - If a step is marked needs_person, it was not done by the builder: write
   that it is left to a person. Do not describe its result. Do not write a
@@ -202,6 +210,7 @@ def _docx_structure(path: Path) -> str:
     has_toc = "TOC \\o" in body or "TOC \\\\o" in body
     has_pages = any("PAGE" in section.footer._element.xml for section in sections)
     header = ""
+    header_blank = False
 
     for section in sections:
         text = " ".join(
@@ -211,6 +220,9 @@ def _docx_structure(path: Path) -> str:
         if text:
             header = text
             break
+
+        if section.header.paragraphs:
+            header_blank = True
 
     parts = [
         f"абзацев с текстом: {len(paragraphs)}",
@@ -225,6 +237,8 @@ def _docx_structure(path: Path) -> str:
 
     if header:
         parts.append(f"верхний колонтитул: «{header}»")
+    elif header_blank:
+        parts.append("верхний колонтитул: пустой")
 
     return "; ".join(parts)
 
@@ -345,6 +359,7 @@ def collect_facts(job: Path | str, now: float | None = None) -> dict[str, Any]:
     if passed is None or total is None or failed is None:
         raise ValueError("report.json has no check result to quote")
 
+    plan = office_build.sanitize_plan(plan)
     deliverable = str(plan.get("deliverable") or "")
     output_files = [str(name) for name in plan.get("output_files") or []]
 
@@ -442,7 +457,17 @@ def collect_facts(job: Path | str, now: float | None = None) -> dict[str, Any]:
             "needs_fill": build.get("needs_fill") or [],
         },
         "needs_person": needs_person,
-        "needs_fill": build.get("needs_fill") or [],
+        "needs_fill": [
+            str(item)
+            for item in build.get("needs_fill") or []
+            if not office_build.placeholder_fields(str(item))
+        ],
+        "blank_fields": [
+            str(item)
+            for item in build.get("blank_fields") or []
+            if not office_build.placeholder_fields(str(item))
+        ],
+        "blank_fields_where": build.get("blank_fields_where") or [],
         "check": check_facts,
         "run": run,
         "files": files,
@@ -660,6 +685,12 @@ def validate_source(source: dict[str, list[str]], facts: dict[str, Any]) -> None
                     problems.append(f"{label}: placeholder left: {marker}")
 
             low = text.lower()
+            blank_names = office_build.placeholder_fields(text)
+
+            if blank_names:
+                problems.append(
+                    f"{label}: personal placeholder «{blank_names[0]}» is not allowed"
+                )
 
             for phrase in FORBIDDEN_PHRASES:
                 if phrase.lower() in low:
