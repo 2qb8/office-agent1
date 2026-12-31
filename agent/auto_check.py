@@ -2233,6 +2233,13 @@ def generate_check(job: Path, plan: dict[str, Any] | None = None) -> Path:
     methodic_text = (
         methodic_path.read_text(encoding="utf-8") if methodic_path.is_file() else ""
     )
+
+    # Lines read from rendered drawn pages are picture text: they never
+    # produce checks, so a criterion that comes only from a picture stays
+    # NOT CHECKED.
+    from agent.methodic_plan import strip_vision_text
+
+    methodic_text = strip_vision_text(methodic_text)
     script = build_script(plan, job.name, methodic_text)
     target = (job / CHECK_SCRIPT_NAME).resolve()
 

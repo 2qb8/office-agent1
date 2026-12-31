@@ -77,6 +77,51 @@ def main() -> int:
         f"(vision: {'yes' if result['vision'] else 'no'}), "
         f"pages needing a person: {needs}"
     )
+
+    for item in methodic.get("vector_pages") or []:
+        found = (
+            f"{item.get('shapes', 0)} shapes, {item.get('lines', 0)} lines, "
+            f"{item.get('curves', 0)} curves = {item.get('ops', 0)} vector ops "
+            f"(threshold {item.get('threshold')})"
+        )
+
+        if item.get("drawn"):
+            outcome = "drawn table/figure"
+        else:
+            outcome = "below threshold, no drawn table/figure"
+
+        print(f"Page {item.get('page')}: {found} -> {outcome}")
+
+    drawn = methodic.get("drawn_pages") or []
+    rendered = methodic.get("rendered_pages") or []
+    cap_hits = methodic.get("render_cap_hits") or []
+    read_pages = methodic.get("vision_read_pages") or []
+    failed = methodic.get("vision_failed_pages") or {}
+    print(
+        "Drawn pages: "
+        + (", ".join(str(number) for number in drawn) or "none")
+        + f"; rendered: {len(rendered)}"
+        + (" (" + ", ".join(str(number) for number in rendered) + ")" if rendered else "")
+        + f"; rendered sent to the model: {methodic.get('rendered_sent', 0)}"
+        + f"; picture limit hits: {len(cap_hits)}"
+        + (" (" + ", ".join(str(number) for number in cap_hits) + ")" if cap_hits else "")
+        + f"; read by vision: {len(read_pages)}"
+        + (" (" + ", ".join(str(number) for number in read_pages) + ")" if read_pages else "")
+    )
+
+    for page, reason in sorted(failed.items()):
+        print(f"Vision failed on page {page}: {reason}")
+
+    if not methodic.get("vision_complete", True):
+        print(
+            "Vision transcription of picture pages is incomplete: "
+            "value grounding is skipped for this plan"
+        )
+
+    for page, reasons in sorted((methodic.get("needs_person_reasons") or {}).items()):
+        for reason in reasons:
+            print(f"Page {page} stayed needs_person: {reason}")
+
     print(
         "Picture files in input/: "
         + (", ".join(result.get("pictures") or []) or "none")
