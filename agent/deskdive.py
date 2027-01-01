@@ -906,8 +906,13 @@ class DeskDiveBridge:
         monitor_id: str | None = None,
         include_image: bool = True,
         roi: dict[str, int] | None = None,
+        save: bool = True,
     ) -> dict[str, Any]:
-        """Capture one HUD-free observation: metadata and JPEG bytes (base64)."""
+        """Capture one HUD-free observation: metadata and JPEG bytes (base64).
+
+        ``save=False`` keeps the observation envelope fresh for a scripted
+        action without writing a new evidence screenshot file.
+        """
 
         # Only fields named in the tool's input schema reach DeskDive.
         # ``include_image`` is not in DeskDive 0.4.2; it is dropped there
@@ -965,7 +970,7 @@ class DeskDiveBridge:
         )
         image_path = None
 
-        if image_data and self.job is not None:
+        if image_data and self.job is not None and save:
             image_path = self._save_observation(image_data, mime_type)
 
         return {

@@ -191,6 +191,121 @@ class DrawingVerifyTests(unittest.TestCase):
         self.assertFalse(missing["ok"])
         self.assertIn("missing lines", missing["proof"])
 
+    def test_shape_text_checks_preset_and_label_in_shape(self) -> None:
+        shape = (
+            f"<w:p {NS}><w:r><w:drawing><wp:anchor><wp:wrapSquare/>"
+            "<a:graphic><a:graphicData "
+            'uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">'
+            '<wps:wsp><wps:cNvPr id="7" name="Oval 1"/>'
+            '<wps:spPr><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom></wps:spPr>'
+            '<wps:txbx><w:txbxContent><w:p><w:r><w:t>Управленческий учет</w:t>'
+            "</w:r></w:p></w:txbxContent></wps:txbx></wps:wsp>"
+            "</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"
+        )
+        path = make_docx(self.root / "shape_text.docx", shape)
+
+        result = drawing_verify.verify_shape_text(
+            path, [{"type": "oval", "text": "Управленческий учет"}]
+        )
+
+        self.assertTrue(result["ok"], result["proof"])
+        self.assertIn("1 of 1 expected shape", result["proof"])
+        self.assertIn("ellipse", result["proof"])
+
+        wrong = drawing_verify.verify_shape_text(
+            path, [{"type": "rect", "text": "Управленческий учет"}]
+        )
+        self.assertFalse(wrong["ok"])
+        self.assertIn("NOT FOUND", wrong["proof"])
+
+    def test_text_box_text_and_wrap_are_proved(self) -> None:
+        path = make_docx(self.root / "text_box.docx", text_box_xml("Юбилей художника"))
+
+        result = drawing_verify.verify_text_box(path, "Юбилей художника")
+
+        self.assertTrue(result["ok"], result["proof"])
+        self.assertIn("Юбилей художника", result["proof"])
+        self.assertIn("wrapSquare", result["proof"])
+
+        wrong = drawing_verify.verify_text_box(path, "Другая надпись")
+        self.assertFalse(wrong["ok"])
+
+    def test_formula_with_extra_builtin_text_is_found(self) -> None:
+        path = make_docx(
+            self.root / "formula2.docx",
+            formula_xml("S=πr^2 A=πr2"),
+        )
+
+        result = drawing_verify.verify_formula(path, "S=πr^2")
+
+        self.assertTrue(result["ok"], result["proof"])
+        self.assertIn("S=πr^2", result["proof"])
+
+    def test_columns_reads_section_column_count(self) -> None:
+        import zipfile
+
+        path = make_docx(self.root / "columns.docx")
+        temp = self.root / "columns_tmp.docx"
+
+        with zipfile.ZipFile(path) as src, zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as dst:
+            for item in src.infolist():
+                data = src.read(item.filename)
+
+                if item.filename == "word/document.xml":
+                    xml = data.decode("utf-8").replace(
+                        "<w:cols ", '<w:cols w:num="2" '
+                    )
+
+                    if 'w:num="2"' not in xml:
+                        xml = xml.replace("</w:sectPr>", '<w:cols w:num="2"/></w:sectPr>')
+
+                    data = xml.encode("utf-8")
+
+                dst.writestr(item, data)
+
+        temp.replace(path)
+        result = drawing_verify.verify_columns(path, 2)
+
+        self.assertTrue(result["ok"], result["proof"])
+        self.assertIn('w:num="2"', result["proof"])
+        self.assertIn("[2]", result["proof"])
+
+        wrong = drawing_verify.verify_columns(path, 3)
+        self.assertFalse(wrong["ok"])
+
+    def test_text_block_checks_font_size_and_line_spacing(self) -> None:
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.shared import Pt
+
+        path = self.root / "block_font.docx"
+        document = Document()
+        paragraph = document.add_paragraph()
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        paragraph.paragraph_format.line_spacing = 1.5
+        run = paragraph.add_run("Дарья Шульга")
+        run.font.name = "Times New Roman"
+        run.font.size = Pt(14)
+        document.save(str(path))
+
+        result = drawing_verify.verify_text_block(
+            path,
+            "Дарья Шульга",
+            style="Normal",
+            alignment="justify",
+            font="Times New Roman",
+            size=14,
+            line_spacing=1.5,
+        )
+
+        self.assertTrue(result["ok"], result["proof"])
+        self.assertIn("Times New Roman 14 on 1 of 1", result["proof"])
+        self.assertIn("line spacing 1.5 on 1 of 1", result["proof"])
+
+        wrong = drawing_verify.verify_text_block(
+            path, "Дарья Шульга", font="Arial"
+        )
+        self.assertFalse(wrong["ok"])
+
     def test_missing_file_and_unknown_kind_are_clear_errors(self) -> None:
         missing = drawing_verify.verify_drawing(self.root / "nope.docx", "wordart")
         self.assertFalse(missing["ok"])

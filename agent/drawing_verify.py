@@ -278,6 +278,9 @@ def verify_text_block(
     *,
     style: str = "",
     alignment: str = "",
+    font: str = "",
+    size: float = 0,
+    line_spacing: float = 0,
 ) -> dict[str, Any]:
     """Prove a whole text block is in the file with its block formatting."""
 
@@ -293,6 +296,9 @@ def verify_text_block(
         "expected_text": _norm(text),
         "style": style,
         "alignment": alignment,
+        "font": font,
+        "size": size,
+        "line_spacing": line_spacing,
         "found": 0,
         "proof": "",
         "lines": [],
@@ -342,8 +348,14 @@ def verify_text_block(
     )
     style_ok = True
     align_ok = True
+    font_ok = True
+    spacing_ok = True
     style_count = 0
     align_count = 0
+    font_count = 0
+    spacing_count = 0
+    wanted_size = float(size or 0)
+    wanted_spacing = float(line_spacing or 0)
 
     for item in paragraphs:
         name = item.style.name if item.style is not None else ""
@@ -358,12 +370,62 @@ def verify_text_block(
         elif wanted_align is not None:
             align_ok = False
 
+        if font or wanted_size:
+            has_font = False
+            has_size = False
+
+            for run in item.runs:
+                run_font = run.font
+                name_value = run_font.name or ""
+
+                rpr = run_font.element.rPr
+
+                if not name_value and rpr is not None and rpr.rFonts is not None:
+                    name_value = str(
+                        rpr.rFonts.get(
+                            "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}ascii"
+                        )
+                        or ""
+                    )
+
+                if (not font or name_value == font) and (
+                    not wanted_size
+                    or (
+                        run_font.size is not None
+                        and abs(run_font.size.pt - wanted_size) < 0.01
+                    )
+                ):
+                    has_font = True
+                    has_size = True
+                    break
+
+            if has_font and has_size:
+                font_count += 1
+            else:
+                font_ok = False
+
+        if wanted_spacing:
+            value = item.paragraph_format.line_spacing
+            actual = None
+
+            if isinstance(value, (int, float)):
+                actual = float(value)
+
+            if actual is not None and abs(actual - wanted_spacing) < 0.01:
+                spacing_count += 1
+            else:
+                spacing_ok = False
+
     style_problem = bool(style) and not style_ok
     align_problem = wanted_align is not None and not align_ok
+    font_problem = bool(font or wanted_size) and not font_ok
+    spacing_problem = bool(wanted_spacing) and not spacing_ok
     result["paragraphs"] = len(paragraphs)
     result["line_breaks"] = line_breaks
     result["style_count"] = style_count
     result["align_count"] = align_count
+    result["font_count"] = font_count
+    result["spacing_count"] = spacing_count
     summary = (
         f"{result['found']} of {len(expected_lines)} line(s) in order; "
         f"{len(paragraphs)} paragraph(s); {line_breaks} line break(s) in XML"
@@ -377,7 +439,25 @@ def verify_text_block(
             f"; alignment {alignment} on {align_count} of {len(paragraphs)}"
         )
 
-    if missing or style_problem or align_problem:
+    if font or wanted_size:
+        summary += (
+            f"; font {font or 'any'} {wanted_size:g} on {font_count} of "
+            f"{len(paragraphs)}"
+        )
+
+    if wanted_spacing:
+        summary += (
+            f"; line spacing {wanted_spacing:g} on {spacing_count} of "
+            f"{len(paragraphs)}"
+        )
+
+    if (
+        missing
+        or style_problem
+        or align_problem
+        or font_problem
+        or spacing_problem
+    ):
         reason = []
 
         if missing:
@@ -388,6 +468,14 @@ def verify_text_block(
 
         if align_problem:
             reason.append(f"alignment {alignment} is not on every paragraph")
+
+        if font_problem:
+            reason.append(f"font {font or 'any'} {wanted_size:g} is not on every paragraph")
+
+        if spacing_problem:
+            reason.append(
+                f"line spacing {wanted_spacing:g} is not on every paragraph"
+            )
 
         result["proof"] = (
             f"Text block NOT FOUND in {path.name}: {summary}; "
@@ -487,5 +575,293 @@ def verify_drawing(
         f"{counts.get('text_box', 0)} text box, "
         f"{counts.get('shape', 0)} shape and "
         f"{counts.get('formula', 0)} equation object(s)."
+    )
+    return result
+
+
+def _shape_records(document: Any) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+
+    for node in document.element.body.iter():
+        if _local(node.tag) != "wsp":
+            continue
+
+        preset = ""
+        text = ""
+        wrap = ""
+
+        for child in node.iter():
+            name = _local(child.tag)
+
+            if name == "prstGeom" and not preset:
+                preset = _attr(child, "prst")
+            elif name == "txbxContent" and not text:
+                text = _text_of(child)
+
+        wrap = _wrap_of(node)
+        records.append({"preset": preset, "text": text, "wrap": wrap})
+
+    return records
+
+
+def verify_shape_text(
+    path: Path | str,
+    shapes: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Prove shapes exist with their type (preset) and text."""
+
+    from . import drawing_library
+
+    path = Path(path).expanduser().resolve()
+    result: dict[str, Any] = {
+        "ok": False,
+        "kind": "shape_text",
+        "file": path.name,
+        "path": str(path),
+        "expected": shapes,
+        "found": 0,
+        "proof": "",
+    }
+
+    if not path.is_file():
+        result["proof"] = f"Shapes NOT verified: file {path} is missing."
+        return result
+
+    if not isinstance(shapes, list) or not shapes:
+        result["proof"] = "Shapes NOT verified: expected shape list is empty."
+        return result
+
+    try:
+        document = _document(path)
+    except Exception as exc:
+        result["proof"] = f"Shapes NOT verified: cannot read the file: {exc}"
+        return result
+
+    records = _shape_records(document)
+    remaining = list(range(len(records)))
+    matched: list[str] = []
+    missing: list[str] = []
+
+    for wanted in shapes:
+        kind = str(wanted.get("type") or "rect")
+        preset = drawing_library.SHAPE_PRESETS.get(kind, kind)
+        wanted_text = _norm(wanted.get("text") or "")
+        found_index = None
+
+        for index in remaining:
+            record = records[index]
+
+            if record["preset"] != preset:
+                continue
+
+            if wanted_text and wanted_text not in record["text"]:
+                continue
+
+            found_index = index
+            break
+
+        if found_index is None:
+            missing.append(f"{preset} «{wanted_text}»" if wanted_text else preset)
+            continue
+
+        record = records[found_index]
+        remaining.remove(found_index)
+        matched.append(
+            f"{record['preset']} «{record['text']}»" if record["text"] else record["preset"]
+        )
+
+    result["found"] = len(matched)
+    result["shapes"] = records
+    presets = ", ".join(item["preset"] for item in records) or "none"
+    summary = (
+        f"{len(matched)} of {len(shapes)} expected shape(s) matched; "
+        f"XML has {len(records)} shape(s): {presets}"
+    )
+
+    if missing:
+        result["proof"] = (
+            f"Shapes NOT FOUND in {path.name}: {summary}; "
+            f"missing: {'; '.join(missing)}."
+        )
+        return result
+
+    result["ok"] = True
+    result["proof"] = (
+        f"Shapes FOUND in {path.name}: {summary}; "
+        f"proof from XML wps:wsp > prstGeom prst and txbxContent text."
+    )
+    return result
+
+
+def verify_text_box(path: Path | str, text: str, *, wrap: str = "square") -> dict[str, Any]:
+    """Prove a text box with the expected text and wrap mode exists."""
+
+    path = Path(path).expanduser().resolve()
+    result: dict[str, Any] = {
+        "ok": False,
+        "kind": "text_box",
+        "file": path.name,
+        "path": str(path),
+        "expected_text": _norm(text),
+        "wrap": wrap,
+        "proof": "",
+    }
+
+    if not path.is_file():
+        result["proof"] = f"Text box NOT verified: file {path} is missing."
+        return result
+
+    try:
+        document = _document(path)
+    except Exception as exc:
+        result["proof"] = f"Text box NOT verified: cannot read the file: {exc}"
+        return result
+
+    records = _shape_records(document)
+    wanted_text = _norm(text)
+    wanted_wrap = f"wrap{str(wrap or 'square').strip().capitalize()}"
+    wanted_wrap = {
+        "wrapsquare": "wrapSquare",
+        "wraptight": "wrapTight",
+        "wrapthrough": "wrapThrough",
+        "wraptopandbottom": "wrapTopAndBottom",
+        "wrapnone": "wrapNone",
+    }.get(wanted_wrap.lower(), "wrapSquare")
+    candidates = [
+        record
+        for record in records
+        if wanted_text in record["text"]
+    ]
+
+    if not candidates:
+        result["proof"] = (
+            f"Text box NOT FOUND in {path.name}: no shape text contains "
+            f"«{wanted_text}». XML has {len(records)} shape(s)."
+        )
+        return result
+
+    for record in candidates:
+        if record["wrap"] == wanted_wrap:
+            result["ok"] = True
+            result["proof"] = (
+                f"Text box FOUND in {path.name}: text «{record['text']}»; "
+                f"wrap {record['wrap']} in the saved file XML "
+                "(wp:anchor > wp:wrapSquare)."
+            )
+            return result
+
+    result["proof"] = (
+        f"Text box NOT verified in {path.name}: text «{wanted_text}» is present "
+        f"but wrap is {candidates[0]['wrap'] or 'none'}, expected {wanted_wrap}."
+    )
+    return result
+
+
+def verify_columns(path: Path | str, count: int = 2) -> dict[str, Any]:
+    """Prove a section in the file has the wanted column count."""
+
+    path = Path(path).expanduser().resolve()
+    result: dict[str, Any] = {
+        "ok": False,
+        "kind": "columns",
+        "file": path.name,
+        "path": str(path),
+        "count": int(count),
+        "proof": "",
+    }
+
+    if not path.is_file():
+        result["proof"] = f"Columns NOT verified: file {path} is missing."
+        return result
+
+    import zipfile
+    import re
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            xml = archive.read("word/document.xml").decode("utf-8")
+    except Exception as exc:
+        result["proof"] = f"Columns NOT verified: cannot read the XML: {exc}"
+        return result
+
+    sections = re.findall(r"<w:sectPr[^>]*>.*?</w:sectPr>", xml, flags=re.S)
+
+    if not sections:
+        sections = re.findall(r"<w:sectPr[^>]*/>", xml)
+
+    counts: list[int] = []
+
+    for section in sections:
+        match = re.search(r"<w:cols\b[^>]*\bw:num=\"(\d+)\"", section)
+
+        if match:
+            counts.append(int(match.group(1)))
+        elif "<w:cols" in section:
+            counts.append(1)
+
+    result["sections"] = counts
+
+    if int(count) in counts:
+        result["ok"] = True
+        result["proof"] = (
+            f"Columns FOUND in {path.name}: section with w:cols w:num=\"{count}\" "
+            f"in the saved file XML; section column counts: {counts}."
+        )
+        return result
+
+    result["proof"] = (
+        f"Columns NOT found in {path.name}: expected w:cols w:num=\"{count}\"; "
+        f"section column counts: {counts or 'none'}."
+    )
+    return result
+
+
+def verify_formula(path: Path | str, text: str) -> dict[str, Any]:
+    """Prove a Word equation object with the expected math text exists."""
+
+    path = Path(path).expanduser().resolve()
+    result: dict[str, Any] = {
+        "ok": False,
+        "kind": "formula",
+        "file": path.name,
+        "path": str(path),
+        "expected_text": _norm(text),
+        "proof": "",
+    }
+
+    if not path.is_file():
+        result["proof"] = f"Equation NOT verified: file {path} is missing."
+        return result
+
+    if not str(text or "").strip():
+        result["proof"] = "Equation NOT verified: expected text is empty."
+        return result
+
+    try:
+        document = _document(path)
+    except Exception as exc:
+        result["proof"] = f"Equation NOT verified: cannot read the file: {exc}"
+        return result
+
+    items = _formula_items(document)
+    wanted = _norm(text).replace(" ", "")
+
+    for item in items:
+        compact = _norm(item.get("text")).replace(" ", "")
+
+        if wanted in compact:
+            result["ok"] = True
+            result["proof"] = (
+                f"Equation FOUND in {path.name}: {len(items)} equation object(s); "
+                f"math XML m:oMath > m:t text «{item['text']}» "
+                f"contains «{text}»."
+            )
+            return result
+
+    result["proof"] = (
+        f"Equation NOT found in {path.name}: {len(items)} equation object(s), "
+        f"none contains «{text}»"
+        + (f"; texts: {[item['text'] for item in items][:3]}" if items else "")
+        + "."
     )
     return result

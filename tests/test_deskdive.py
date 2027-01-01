@@ -2330,20 +2330,20 @@ class DeskDiveStepTests(FakeServerCase):
         by_step = {entry["step"]: entry for entry in stored["steps"]}
         self.assertTrue(by_step[2]["verify"]["ok"])
         self.assertIn("WordArt FOUND", by_step[2]["verify"]["proof"])
-        # Counts per task: exact actions need no model calls; one screenshot
-        # per sent action plus one fresh screen read after the scripted wait.
+        # Counts per task: exact actions need no model calls; one evidence
+        # screenshot at the task start, other observations stay hidden.
         self.assertEqual(
             by_step[2]["run"],
-            {"model_calls": 0, "screenshots": 5, "actions": 4},
+            {"model_calls": 0, "screenshots": 1, "actions": 4},
         )
         self.assertEqual(
             result["task_counts"],
-            [{"step": 2, "model_calls": 0, "screenshots": 5, "actions": 4}],
+            [{"step": 2, "model_calls": 0, "screenshots": 1, "actions": 4}],
         )
         self.assertEqual(result["model_calls"], [])
         counts_log = (job / "run.log").read_text(encoding="utf-8")
         self.assertIn(
-            "Task counts step 2: model_calls=0 screenshots=5 actions=4",
+            "Task counts step 2: model_calls=0 screenshots=1 actions=4",
             counts_log,
         )
         self.assertEqual(

@@ -1563,9 +1563,6 @@ class ScriptedActionLLM:
             self.pending_step = step_id
 
             if step_id is not None:
-                self.screens_by_step[step_id] = (
-                    self.screens_by_step.get(step_id, 0) + 1
-                )
                 self.actions_by_step[step_id] = (
                     self.actions_by_step.get(step_id, 0) + 1
                 )
@@ -1608,6 +1605,28 @@ def _verify_office_drawings(
                 str(verify_spec.get("text") or ""),
                 style=str(verify_spec.get("style") or ""),
                 alignment=str(verify_spec.get("alignment") or ""),
+                font=str(verify_spec.get("font") or ""),
+                size=float(verify_spec.get("size") or 0),
+                line_spacing=float(verify_spec.get("line_spacing") or 0),
+            )
+        elif kind == "shape_text":
+            result = drawing_verify.verify_shape_text(
+                path,
+                list(verify_spec.get("shapes") or []),
+            )
+        elif kind == "text_box":
+            result = drawing_verify.verify_text_box(
+                path,
+                str(verify_spec.get("text") or ""),
+                wrap=str(verify_spec.get("wrap") or "square"),
+            )
+        elif kind == "columns":
+            result = drawing_verify.verify_columns(
+                path, int(verify_spec.get("count") or 2)
+            )
+        elif kind == "formula":
+            result = drawing_verify.verify_formula(
+                path, str(verify_spec.get("text") or "")
             )
         else:
             result = drawing_verify.verify_drawing(
@@ -2108,6 +2127,18 @@ def run_desk_task(
                 screenshots += 1
                 tracker.add_screenshots(1)
 
+            if isinstance(client, ScriptedActionLLM):
+                upcoming = (
+                    client.steps[client.index]
+                    if client.index < len(client.steps)
+                    else None
+                )
+
+                if upcoming is not None:
+                    client.screens_by_step[upcoming] = (
+                        client.screens_by_step.get(upcoming, 0) + 1
+                    )
+
             summary = screen_summary(observation.get("meta"))
             image_bytes, mime_type = prepare_image(
                 image_b64,
@@ -2218,33 +2249,19 @@ def run_desk_task(
                 break
 
             if isinstance(client, ScriptedActionLLM) and client.slept:
-                # A scripted wait passed: read the screen again so the next
-                # action uses a fresh envelope and the right window.
+                # A scripted wait passed: refresh the envelope quietly. No
+                # extra evidence screenshot is saved for a scripted action.
                 client.slept = False
 
                 try:
                     fresh = active_bridge.observe(
-                        max_size=list(OBSERVE_MAX_SIZE)
+                        max_size=list(OBSERVE_MAX_SIZE), save=False
                     )
                 except DeskDiveError:
                     fresh = None
 
                 if isinstance(fresh, dict):
                     observation = fresh
-                    fresh_path = fresh.get("image_path")
-
-                    if fresh_path:
-                        evidence.append(str(fresh_path))
-
-                    if str(fresh.get("image_base64") or ""):
-                        screenshots += 1
-                        tracker.add_screenshots(1)
-
-                        if client.pending_step is not None:
-                            client.screens_by_step[client.pending_step] = (
-                                client.screens_by_step.get(client.pending_step, 0)
-                                + 1
-                            )
 
             if action["action"] == "done":
                 final_summary = str(action.get("summary") or "")
@@ -2599,6 +2616,115 @@ def run_desk_task(
                     "status": str((receipt or {}).get("status") or "executed"),
                 }
             )
+
+            if isinstance(client, ScriptedActionLLM):
+                # Exact scripted steps run their remaining actions in this
+                # same loop step: each action gets a quiet fresh envelope,
+                # no extra screenshot and no model round trip. The STOP file
+                # is checked before every action.
+                current_step = client.pending_step
+                scripted_failed = False
+
+                while client.index < len(client.actions):
+                    if client.steps[client.index] != current_step:
+                        break
+
+                    if stop_requested(job_path):
+                        status = "stopped"
+                        error = (
+                            "Stop flag found in the job folder; the task "
+                            "stopped before the next action."
+                        )
+                        scripted_failed = True
+                        break
+
+                    reply2 = client.generate(
+                        messages,
+                        temperature=0.0,
+                        max_tokens=call_limit,
+                        json_schema=action_schema,
+                    )
+                    next_action = parse_action(reply2)
+
+                    if next_action["action"] == "done":
+                        break
+
+                    next_desktop = to_desktop_action(next_action)
+
+                    if isinstance(next_desktop, dict) and "text" in next_desktop:
+                        typed_text = str(next_desktop.get("text") or "")
+
+                        if (
+                            "\n" in typed_text or "\r" in typed_text
+                        ) and set_clipboard_text(typed_text):
+                            next_desktop = {"key": {"chord": ["ctrl", "v"]}}
+
+                    retry_next = False
+
+                    for attempt in range(6):
+                        try:
+                            hidden = active_bridge.observe(
+                                max_size=list(OBSERVE_MAX_SIZE), save=False
+                            )
+                            hidden_env = (hidden.get("meta") or {}).get("envelope")
+                            next_receipt = active_bridge.act(
+                                next_desktop,
+                                envelope=hidden_env
+                                if isinstance(hidden_env, dict)
+                                else None,
+                            )
+                        except DeskDiveError as exc:
+                            refused = (
+                                exc.kind == "refused"
+                                and exc.detail in REFRESH_REFUSALS
+                            )
+                            nack = (
+                                exc.kind == "protocol"
+                                and "unknown session state 'nack'" in str(exc)
+                            )
+
+                            if (refused or nack) and attempt < 5:
+                                client.retry()
+                                time.sleep(1.0 * (attempt + 1))
+                                retry_next = True
+                                break
+
+                            status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
+                            error = str(exc)
+                            scripted_failed = True
+
+                            history.append(
+                                {
+                                    "step": step,
+                                    "action": next_action,
+                                    "ok": False,
+                                    "kind": exc.kind,
+                                    "error": str(exc),
+                                }
+                            )
+                            break
+                        else:
+                            history.append(
+                                {
+                                    "step": step,
+                                    "action": next_action,
+                                    "ok": True,
+                                    "status": str(
+                                        (next_receipt or {}).get("status")
+                                        or "executed"
+                                    ),
+                                }
+                            )
+                            break
+
+                    if scripted_failed:
+                        break
+
+                    if retry_next:
+                        continue
+
+                if scripted_failed:
+                    break
         else:
             status = "step_limit"
             error = (

@@ -144,3 +144,57 @@ build → own check → report text → report file → report check.
   multiline text with one Ctrl+V.
 - No `report.docx` (run with `--no-report`); Word was closed by the path
   (`Alt+F4`) and the desktop was left clean.
+
+## Run: full Лаб 12 with fixed drawing actions (step10-lab12)
+
+- Date: 2027-01-01 (Asia/Novosibirsk, +07:00)
+- Job folder: `jobs/step10-lab12` (untracked; new folder, older jobs untouched)
+- What was tested: the whole Лаб 12 in one real Word session with the
+  fixed-action library only. Plan order: 1 builder makes an empty
+  `Лаб12.docx`; 2 whole text block (Times New Roman 14, line spacing 1.5,
+  Normal, justify); 3 two columns; 4 formula `S=πr^2`; 5 figure 2 shapes
+  with text; 6 task 2 (figure 3) left as `needs_person`; 7 PC block
+  diagram shapes with text; 8 text box «Юбилей художника» with square wrap;
+  9 WordArt «Графические объекты в MS Word», then save and close.
+- Step 6 (figure 3): no person decision was made by the run. The owner must
+  read the text near the arrows on methodic page 5: the PDF render breaks
+  these vertical labels into cut pieces, so the exact words near the arrows
+  cannot be read.
+- Fixed actions and focus: every shape step opens the Shapes gallery, places
+  the shape, presses `F2` to put focus inside the shape, types the label and
+  presses `Esc` twice. The formula step ends with `Ctrl+End` so the equation
+  context cannot swallow the next Insert keys. The text box step opens the
+  Text Box gallery, clicks the Simple Text Box tile once, types the text,
+  presses `Esc` and `Ctrl+End`; the text box step now runs after the shapes
+  so no later shape click can overwrite it. WordArt runs last and closes Word.
+- Result: status `done`, ok true, 8 loop steps of 60, 8 screenshots.
+  Lab check inside the loop: round 1 pass, 9 of 9 checks. All 7 XML verify
+  kinds passed:
+  - step 2 text_block: 5 of 5 lines in order; 5 paragraphs; Normal 5 of 5;
+    justify 5 of 5; Times New Roman 14 on 5 of 5; line spacing 1.5 on 5 of 5;
+  - step 3 columns: `w:cols w:num="2"`, section counts `[2]`;
+  - step 4 formula: 1 equation object; `m:t` text «S=πr^2 A=πr2» contains
+    «S=πr^2»;
+  - step 5 shape_text: 6 of 6 shapes matched (rect, ellipse, rightArrow,
+    etc.) with their labels in shape text;
+  - step 7 shape_text: 8 of 8 shapes matched with their labels in shape text;
+  - step 8 text_box: text «Юбилей художника», wrap `wrapSquare`;
+  - step 9 wordart: 1 WordArt object with text «Графические объекты в MS Word».
+- Article paragraph: the text block proof shows 5 of 5 article lines matched
+  with no extra label text in the article paragraph.
+- Counts per task (in `build.json` `run` and `report.json` `task_counts`):
+  step 2 — 0 model calls, 1 screenshot, 14 actions;
+  step 3 — 0, 1, 6;
+  step 4 — 0, 1, 8;
+  step 5 — 0, 1, 60;
+  step 7 — 0, 1, 74;
+  step 8 — 0, 1, 7;
+  step 9 — 0, 1, 10.
+  Total 0 model calls, 7 screenshots, 179 actions; total time 150.7 s.
+- Report: `jobs/step10-lab12/output/report.docx` built, report check passed
+  9 of 9 with provider `gemini`, 0 failed; `report.json` status `done`.
+  `needs_fill` and `blank_fields` are empty.
+- Files: `jobs/step10-lab12/output/Лаб12.docx` and `report.docx`;
+  proofs in `build.json` and `run.log`; screenshots
+  `jobs/step10-lab12/evidence/desktop/observe-001.jpg` … `observe-008.jpg`.
+  Desktop left clean: Word was closed.

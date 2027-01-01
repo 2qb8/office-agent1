@@ -1154,7 +1154,12 @@ def route_step(
     needs_person = bool(step.get("needs_person"))
     features: list[str] = []
     spec = step.get("deskdive") if isinstance(step.get("deskdive"), dict) else None
-    exact_path = bool(spec and spec.get("actions"))
+    from . import drawing_library
+
+    kind = str(spec.get("kind") or "").strip().lower() if spec else ""
+    exact_path = bool(
+        spec and (spec.get("actions") or kind in drawing_library.KINDS)
+    )
 
     if target and is_docx(target):
         features = [name for name, rule in WORD_STRONG_RULES if rule.search(text)]
@@ -1174,7 +1179,9 @@ def route_step(
             "route": "deskdive",
             "target": target,
             "features": features,
-            "reason": "в шаге есть точный путь действий Word: "
+            "reason": "в шаге есть точный путь действий Word"
+            + (f" ({kind})" if kind else "")
+            + ": "
             + str(spec.get("target") or spec.get("menu") or "рисование")[:200],
         }
 
@@ -1245,28 +1252,11 @@ def prepare_deskdive_spec(
     if not isinstance(spec, dict):
         return None, "deskdive action path is missing"
 
+    from . import drawing_library
+
+    kind = str(spec.get("kind") or "").strip().lower()
     actions = spec.get("actions")
-
-    if not isinstance(actions, list) or not actions:
-        return None, "deskdive.actions must be a non-empty list"
-
-    for index, action in enumerate(actions, start=1):
-        if not isinstance(action, dict) or action.get("action") not in DESK_ACTIONS:
-            return None, f"deskdive.actions item {index} is not a known action"
-
     verify = spec.get("verify")
-
-    if not isinstance(verify, dict) or not verify.get("kind"):
-        return None, "deskdive.verify with a drawing kind is missing"
-
-    if str(verify.get("kind")).lower() not in {
-        "wordart",
-        "text_box",
-        "shape",
-        "formula",
-        "text_block",
-    }:
-        return None, f"deskdive.verify kind is unknown: {verify.get('kind')}"
 
     picture_name = Path(str(spec.get("picture") or "")).name
 
@@ -1299,7 +1289,54 @@ def prepare_deskdive_spec(
         "job": str(job),
         "picture": str(copy_path.resolve()),
     }
+
+    if (not isinstance(actions, list) or not actions) and kind in drawing_library.KINDS:
+        try:
+            built = drawing_library.build(kind, dict(spec), mapping)
+        except ValueError as exc:
+            return None, f"deskdive library entry {kind}: {exc}"
+
+        if not isinstance(verify, dict) or not verify.get("kind"):
+            verify = built["verify"]
+
+        spec = dict(spec)
+        spec["target"] = spec.get("target") or built["target"]
+        spec["menu"] = spec.get("menu") or built["menu"]
+        spec["keys"] = spec.get("keys") or built["keys"]
+        actions = built["actions"]
+
+    if not isinstance(actions, list) or not actions:
+        return None, "deskdive.actions must be a non-empty list"
+
+    for index, action in enumerate(actions, start=1):
+        if not isinstance(action, dict) or action.get("action") not in DESK_ACTIONS:
+            return None, f"deskdive.actions item {index} is not a known action"
+
+    if not isinstance(verify, dict) or not verify.get("kind"):
+        return None, "deskdive.verify with a drawing kind is missing"
+
+    if str(verify.get("kind")).lower() not in {
+        "wordart",
+        "text_box",
+        "shape",
+        "shape_text",
+        "formula",
+        "columns",
+        "text_block",
+    }:
+        return None, f"deskdive.verify kind is unknown: {verify.get('kind')}"
+
+    if str(verify.get("kind")).lower() == "text_block":
+        verify = dict(verify)
+        verify.setdefault("font", spec.get("font") or drawing_library.DEFAULT_FONT)
+        verify.setdefault("size", spec.get("size") or drawing_library.DEFAULT_SIZE)
+        verify.setdefault(
+            "line_spacing",
+            spec.get("line_spacing") or drawing_library.DEFAULT_LINE_SPACING,
+        )
+
     normalized = {
+        "kind": kind,
         "picture_source": f"{source.parent.name}/{picture_name}",
         "picture_path": str(copy_path.relative_to(job)).replace("\\", "/"),
         "target": str(spec.get("target") or ""),
