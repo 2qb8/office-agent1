@@ -1153,6 +1153,8 @@ def route_step(
     text = f"{step.get('action') or ''} {step.get('details') or ''}"
     needs_person = bool(step.get("needs_person"))
     features: list[str] = []
+    spec = step.get("deskdive") if isinstance(step.get("deskdive"), dict) else None
+    exact_path = bool(spec and spec.get("actions"))
 
     if target and is_docx(target):
         features = [name for name, rule in WORD_STRONG_RULES if rule.search(text)]
@@ -1161,6 +1163,20 @@ def route_step(
             for name, rule in WORD_BROAD_RULES:
                 if name not in features and rule.search(text):
                     features.append(name)
+
+    if exact_path and target and is_docx(target):
+        # The plan step carries exact Word actions (menu path, keys, target
+        # text or shape name): the step goes to the DeskDive loop.
+        features = ["точные действия Word"] + [
+            name for name in features if name != "точные действия Word"
+        ]
+        return {
+            "route": "deskdive",
+            "target": target,
+            "features": features,
+            "reason": "в шаге есть точный путь действий Word: "
+            + str(spec.get("target") or spec.get("menu") or "рисование")[:200],
+        }
 
     if features and target:
         return {
@@ -1187,6 +1203,112 @@ def route_step(
         "features": [],
         "reason": "шаг собирается программой на Python",
     }
+
+
+DESK_ACTIONS = {"click", "type", "key", "scroll", "wait"}
+
+
+def _replace_placeholders(value: Any, mapping: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        for key, replacement in mapping.items():
+            value = value.replace("{" + key + "}", replacement)
+        return value
+
+    if isinstance(value, list):
+        return [_replace_placeholders(item, mapping) for item in value]
+
+    if isinstance(value, dict):
+        return {
+            key: _replace_placeholders(item, mapping)
+            for key, item in value.items()
+        }
+
+    return value
+
+
+def prepare_deskdive_spec(
+    job: Path,
+    step: dict[str, Any],
+    target: str,
+) -> tuple[dict[str, Any] | None, str]:
+    """Normalize a step's exact DeskDive action path; copy its picture.
+
+    The picture must be a real file in the job's input/ folder (or inputs/):
+    the build copies it into deskdive/step-<n>/ and never invents a picture.
+    """
+
+    import shutil
+
+    job = Path(job).expanduser().resolve()
+    spec = step.get("deskdive")
+
+    if not isinstance(spec, dict):
+        return None, "deskdive action path is missing"
+
+    actions = spec.get("actions")
+
+    if not isinstance(actions, list) or not actions:
+        return None, "deskdive.actions must be a non-empty list"
+
+    for index, action in enumerate(actions, start=1):
+        if not isinstance(action, dict) or action.get("action") not in DESK_ACTIONS:
+            return None, f"deskdive.actions item {index} is not a known action"
+
+    verify = spec.get("verify")
+
+    if not isinstance(verify, dict) or not verify.get("kind"):
+        return None, "deskdive.verify with a drawing kind is missing"
+
+    if str(verify.get("kind")).lower() not in {
+        "wordart",
+        "text_box",
+        "shape",
+        "formula",
+        "text_block",
+    }:
+        return None, f"deskdive.verify kind is unknown: {verify.get('kind')}"
+
+    picture_name = Path(str(spec.get("picture") or "")).name
+
+    if not picture_name:
+        return None, "deskdive.picture is missing (a methodic page picture)"
+
+    source = None
+
+    for folder in ("input", "inputs"):
+        candidate = job / folder / picture_name
+
+        if candidate.is_file():
+            source = candidate
+            break
+
+    if source is None:
+        return None, (
+            f"DeskDive picture {picture_name} not found in the job input/ "
+            "folder; a picture is never invented"
+        )
+
+    step_number = step.get("step") or 1
+    picture_dir = job / "deskdive" / f"step-{step_number}"
+    picture_dir.mkdir(parents=True, exist_ok=True)
+    copy_path = picture_dir / picture_name
+    shutil.copy2(source, copy_path)
+    output_file = (job / "output" / Path(str(target)).name).resolve()
+    mapping = {
+        "file": str(output_file),
+        "job": str(job),
+        "picture": str(copy_path.resolve()),
+    }
+    normalized = {
+        "picture_source": f"{source.parent.name}/{picture_name}",
+        "picture_path": str(copy_path.relative_to(job)).replace("\\", "/"),
+        "target": str(spec.get("target") or ""),
+        "menu": str(spec.get("menu") or ""),
+        "keys": [str(item) for item in spec.get("keys") or []],
+        "actions": _replace_placeholders(list(actions), mapping),
+        "verify": _replace_placeholders(dict(verify), mapping),
+    }
+    return normalized, ""
 
 
 def deskdive_goal(
@@ -1239,6 +1361,26 @@ def deskdive_goal(
         if values:
             lines.append("Тексты и данные шага (вставь их в Word):")
             lines.extend(f"- {value}" for value in values)
+
+        spec = entry.get("deskdive") if isinstance(entry.get("deskdive"), dict) else None
+
+        if spec:
+            lines.append("Точный путь действий в Word:")
+
+            if spec.get("menu"):
+                lines.append(f"- меню: {spec.get('menu')}")
+
+            if spec.get("keys"):
+                lines.append("- клавиши: " + ", ".join(spec.get("keys") or []))
+
+            if spec.get("target"):
+                lines.append(f"- что должно появиться: {spec.get('target')}")
+
+            if spec.get("picture_path"):
+                lines.append(
+                    "- рисунок страницы методички: "
+                    + str((job / str(spec["picture_path"])).resolve())
+                )
 
     pictures: list[str] = []
 
@@ -2422,6 +2564,18 @@ def build_job(
             entry["reason"] = "real_app_tools"
             entry["why"] = route["reason"]
             entry["features"] = route["features"]
+
+            if isinstance(step.get("deskdive"), dict):
+                spec, spec_error = prepare_deskdive_spec(job, step, target)
+
+                if spec_error:
+                    entry["status"] = "failed"
+                    entry["error"] = spec_error
+                    steps_result.append(entry)
+                    continue
+
+                entry["deskdive"] = spec
+
             deskdive_steps.append(number)
             deskdive_reasons[str(number)] = route["reason"]
             steps_result.append(entry)

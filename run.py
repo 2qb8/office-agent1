@@ -472,6 +472,7 @@ def command_desk(arguments: argparse.Namespace) -> int:
             max_steps=arguments.max_steps,
             env=env,
             use_ai=False if arguments.no_ai else None,
+            report=not arguments.no_report,
         )
 
         print(f"Status: {result['status']}")
@@ -711,6 +712,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="no_ai",
         action="store_true",
         help="Do not call a vision model",
+    )
+    desk_parser.add_argument(
+        "--no-report",
+        dest="no_report",
+        action="store_true",
+        help="Passed the lab check but do not write report.docx",
     )
     desk_parser.add_argument(
         "--set-path",

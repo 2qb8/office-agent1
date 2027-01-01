@@ -78,6 +78,40 @@ def text_result(data, is_error=False):
     }
 
 
+def add_wordart(path, text):
+    import html
+    import zipfile
+
+    para = (
+        '<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">'
+        '<w:r><w:drawing><wp:anchor><wp:wrapSquare/>'
+        '<a:graphic><a:graphicData '
+        'uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">'
+        '<wps:wsp><wps:cNvPr id="4" name="WordArt 1"/><wps:txbx><w:txbxContent>'
+        '<w:p><w:r><w:t>' + html.escape(text) + '</w:t></w:r></w:p>'
+        '</w:txbxContent></wps:txbx><wps:spPr><a:prstTxWarp prst="textArchUp"/>'
+        '</wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>'
+        '</w:r></w:p>'
+    )
+    tmp = path + ".tmp"
+
+    with zipfile.ZipFile(path) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+
+            if item.filename == "word/document.xml":
+                doc = data.decode("utf-8")
+                doc = doc.replace("</w:body>", para + "</w:body>", 1)
+                data = doc.encode("utf-8")
+
+            dst.writestr(item, data)
+
+    os.replace(tmp, path)
+
+
 while True:
     line = sys.stdin.readline()
     if not line:
@@ -310,6 +344,20 @@ while True:
                     },
                 })
         elif name == "desktop_act":
+            action = args.get("action") if isinstance(args, dict) else None
+
+            if MODE == "draw_wordart" and isinstance(action, dict):
+                pasted = (action.get("key") or {}).get("chord") == ["ctrl", "v"]
+
+                if "text" in action or pasted:
+                    target = os.environ.get("FAKE_DESKDIVE_DRAW", "")
+
+                    if target and os.path.isfile(target):
+                        add_wordart(
+                            target,
+                            str(action.get("text") or "Графические объекты в MS Word"),
+                        )
+
             if MODE in {"refuse_once", "nack_once"} and not ACTED:
                 ACTED = True
                 data = (
@@ -2207,6 +2255,166 @@ class DeskDiveStepTests(FakeServerCase):
         self.assertIn("DeskDive loop: steps=2 status=done", log)
         stored = json.loads((job / "report.json").read_text(encoding="utf-8"))
         self.assertEqual(stored["deskdive"]["status"], "done")
+
+    def make_exact_job(self):
+        from PIL import Image
+        from tests.test_office_build import DOCX_NAME, docx_plan, write_office_job
+
+        plan = docx_plan(values=["заголовок 1: Введение"])
+        plan["steps"].append(
+            {
+                "step": 2,
+                "action": f"Заголовок WordArt в {DOCX_NAME}",
+                "details": "Вставить объект WordArt с текстом заголовка.",
+                "values": [],
+                "needs_person": False,
+                "deskdive": {
+                    "picture": "picture_1.png",
+                    "target": "WordArt «Графические объекты в MS Word»",
+                    "menu": "Insert > WordArt (Alt, N, W)",
+                    "keys": ["alt+n", "w", "enter"],
+                    "actions": [
+                        {"action": "key", "keys": ["alt", "n"]},
+                        {"action": "key", "keys": ["w"]},
+                        {"action": "type", "text": "Графические объекты в MS Word"},
+                        {"action": "wait", "seconds": 0.01},
+                        {"action": "key", "keys": ["ctrl", "s"]},
+                    ],
+                    "verify": {
+                        "kind": "wordart",
+                        "text": "Графические объекты в MS Word",
+                    },
+                },
+            }
+        )
+        job = write_office_job(self.job, plan)
+        (job / "input").mkdir(exist_ok=True)
+        Image.new("RGB", (40, 60), (240, 240, 240)).save(
+            job / "input" / "picture_1.png"
+        )
+        (job / "methodic.txt").write_text(
+            "--- Страница 1 ---\nСоздайте файл работы по заданию.\n",
+            encoding="utf-8",
+        )
+        return job, DOCX_NAME
+
+    def test_exact_action_path_runs_in_order_and_verify_proves_wordart(self):
+        job, name = self.make_exact_job()
+        env = self.env("draw_wordart")
+        env["FAKE_DESKDIVE_DRAW"] = str(job / "output" / name)
+        bridge = DeskDiveBridge(job=job, path=self.script, env=env)
+
+        result = run_desk_task(
+            job,
+            "Сделай работу",
+            max_steps=20,
+            bridge=bridge,
+            report=False,
+        )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["status"], "done")
+        # The exact actions went to DeskDive in plan order, then done.
+        sent = [item["arguments"]["action"] for item in self.tools_called("desktop_act")]
+        self.assertEqual(sent[0], {"key": {"chord": ["alt", "n"]}})
+        self.assertEqual(sent[1], {"key": {"chord": ["w"]}})
+        self.assertEqual(sent[2], {"text": "Графические объекты в MS Word"})
+        # The scripted pause is a local sleep, not a DeskDive action.
+        self.assertEqual(sent[3], {"key": {"chord": ["ctrl", "s"]}})
+        # The verify step read the saved file XML and proved the WordArt.
+        verify = result["verify"][0]
+        self.assertTrue(verify["ok"], verify["proof"])
+        self.assertIn("WordArt FOUND", verify["proof"])
+        self.assertEqual(verify["step"], 2)
+        stored = json.loads((job / "build.json").read_text(encoding="utf-8"))
+        by_step = {entry["step"]: entry for entry in stored["steps"]}
+        self.assertTrue(by_step[2]["verify"]["ok"])
+        self.assertIn("WordArt FOUND", by_step[2]["verify"]["proof"])
+        # Counts per task: exact actions need no model calls; one screenshot
+        # per sent action plus one fresh screen read after the scripted wait.
+        self.assertEqual(
+            by_step[2]["run"],
+            {"model_calls": 0, "screenshots": 5, "actions": 4},
+        )
+        self.assertEqual(
+            result["task_counts"],
+            [{"step": 2, "model_calls": 0, "screenshots": 5, "actions": 4}],
+        )
+        self.assertEqual(result["model_calls"], [])
+        counts_log = (job / "run.log").read_text(encoding="utf-8")
+        self.assertIn(
+            "Task counts step 2: model_calls=0 screenshots=5 actions=4",
+            counts_log,
+        )
+        self.assertEqual(
+            by_step[2]["deskdive"]["picture_path"],
+            "deskdive/step-2/picture_1.png",
+        )
+        self.assertFalse((job / "output" / "report.docx").exists())
+        log = (job / "run.log").read_text(encoding="utf-8")
+        self.assertIn("Verify step 2 (wordart): OK", log)
+        self.assertIn("WordArt FOUND", log)
+
+    def test_multiline_text_block_is_pasted_with_one_ctrl_v(self):
+        from unittest import mock
+
+        job, name = self.make_exact_job()
+        plan_path = job / "plan.json"
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        plan["steps"][1]["deskdive"]["actions"][2] = {
+            "action": "type",
+            "text": "Строка 1\n\nСтрока 2\nСтрока 3",
+        }
+        plan_path.write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        env = self.env("draw_wordart")
+        env["FAKE_DESKDIVE_DRAW"] = str(job / "output" / name)
+        bridge = DeskDiveBridge(job=job, path=self.script, env=env)
+
+        with mock.patch(
+            "agent.desk_agent.set_clipboard_text", return_value=True
+        ) as clip:
+            result = run_desk_task(
+                job,
+                "Сделай работу",
+                max_steps=20,
+                bridge=bridge,
+                report=False,
+            )
+
+        self.assertTrue(result["ok"], result.get("error"))
+        clip.assert_called_with("Строка 1\n\nСтрока 2\nСтрока 3")
+        sent = [
+            item["arguments"]["action"]
+            for item in self.tools_called("desktop_act")
+        ]
+        self.assertEqual(sent[2], {"key": {"chord": ["ctrl", "v"]}})
+
+    def test_exact_action_path_without_the_drawing_fails_verify_cleanly(self):
+        job, name = self.make_exact_job()
+
+        result = run_desk_task(
+            job,
+            "Сделай работу",
+            max_steps=20,
+            bridge=self.bridge("normal"),
+            report=False,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "verify_failed")
+        self.assertIn("WordArt NOT found", result["error"])
+        verify = result["verify"][0]
+        self.assertFalse(verify["ok"])
+        self.assertIn("0 WordArt", verify["proof"])
+        stored = json.loads((job / "build.json").read_text(encoding="utf-8"))
+        by_step = {entry["step"]: entry for entry in stored["steps"]}
+        self.assertFalse(by_step[2]["verify"]["ok"])
+        self.assertFalse((job / "output" / "report.docx").exists())
+        report = json.loads((job / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "verify_failed")
+        self.assertEqual(report["deskdive"]["status"], "verify_failed")
 
     def test_ask_in_desdive_loop_fails_cleanly_without_a_report(self):
         from tests.test_office_build import report_reply

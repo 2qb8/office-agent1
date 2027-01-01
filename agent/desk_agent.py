@@ -42,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
-from agent import auto_check, cost, office_build, report_source, router
+from agent import auto_check, cost, drawing_verify, office_build, report_source, router
 from agent.deskdive import (
     REFRESH_REFUSALS,
     DeskDiveBridge,
@@ -177,6 +177,14 @@ Allowed replies:
 {"action":"wait","seconds":1}
 {"action":"done","summary":"what was achieved"}
 {"action":"ask","question":"what you need from the user"}
+
+TEXT AND FORMATTING
+- Put a whole text block into ONE type action: put \n inside the text
+  for line breaks and blank lines between paragraphs. Never type one
+  sentence per call. A text with \n is pasted with Ctrl+V by the loop.
+- Format the whole block with Word commands after selecting it (for
+  example Ctrl+A, then Ctrl+E for centre or Ctrl+Alt+1 for Heading 1),
+  not sentence by sentence.
 
 Rules:
 - x and y are normalized screen coordinates from 0.0 to 1.0 of the full
@@ -689,6 +697,66 @@ def parse_action(reply: str) -> dict[str, Any]:
     return {"action": "ask", "question": question}
 
 
+def set_clipboard_text(text: str) -> bool:
+    """Put Unicode text on the Windows clipboard for a one-action paste."""
+
+    if os.name != "nt":
+        return False
+
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_int
+    user32.EmptyClipboard.restype = ctypes.c_int
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.restype = ctypes.c_int
+    opened = False
+
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+
+        time.sleep(0.05)
+
+    if not opened:
+        return False
+
+    try:
+        user32.EmptyClipboard()
+        data = (text + "\0").encode("utf-16-le")
+        handle = kernel32.GlobalAlloc(0x0042, len(data))
+
+        if not handle:
+            return False
+
+        pointer = kernel32.GlobalLock(handle)
+
+        if not pointer:
+            kernel32.GlobalFree(handle)
+            return False
+
+        ctypes.memmove(pointer, data, len(data))
+        kernel32.GlobalUnlock(handle)
+
+        if not user32.SetClipboardData(13, handle):
+            kernel32.GlobalFree(handle)
+            return False
+
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
 def to_desktop_action(action: dict[str, Any]) -> dict[str, Any] | None:
     """Map one model action to the DeskDive ``desktop_act`` action object."""
 
@@ -735,10 +803,14 @@ def to_desktop_action(action: dict[str, Any]) -> dict[str, Any] | None:
         }
 
     if kind == "wait":
+        # DeskDive expects whole seconds and nanos as integers.
+        seconds = max(0.0, float(action.get("seconds", 1.0)))
+        secs = int(seconds)
+        nanos = int(round((seconds - secs) * 1_000_000_000))
         return {
             "wait": {
-                "secs": float(action.get("seconds", 1.0)),
-                "nanos": 0,
+                "secs": secs,
+                "nanos": nanos,
             }
         }
 
@@ -945,6 +1017,8 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             "check": payload.get("check"),
             "build": payload.get("build"),
             "deskdive": payload.get("deskdive"),
+            "verify": payload.get("verify") or [],
+            "task_counts": payload.get("task_counts") or [],
             "report": payload.get("report"),
             "needs_fill": (payload.get("build") or {}).get("needs_fill") or [],
             "blank_fields": (payload.get("build") or {}).get("blank_fields") or [],
@@ -1142,6 +1216,27 @@ def _write_task_report(job: Path, payload: dict[str, Any]) -> None:
             lines.append(
                 f"DeskDive error: {str(desk_info['error'])[:300]}"
             )
+
+    for item in payload.get("task_counts") or []:
+        if not isinstance(item, dict):
+            continue
+
+        lines.append(
+            f"Task counts step {item.get('step')}: "
+            f"model_calls={item.get('model_calls')} "
+            f"screenshots={item.get('screenshots')} "
+            f"actions={item.get('actions')}"
+        )
+
+    for item in payload.get("verify") or []:
+        if not isinstance(item, dict):
+            continue
+
+        outcome = "OK" if item.get("ok") else "FAILED"
+        lines.append(
+            f"Verify step {item.get('step')} ({item.get('kind')}): "
+            f"{outcome} — {str(item.get('proof') or '')[:400]}"
+        )
 
     report_info = payload.get("report")
 
@@ -1415,6 +1510,134 @@ def _run_build_phase(
     return plan
 
 
+class ScriptedActionLLM:
+    """Return exact plan-step actions, then done: no model calls at all."""
+
+    def __init__(
+        self,
+        actions: list[dict[str, Any]],
+        summary: str,
+        steps: list[Any] | None = None,
+    ) -> None:
+        self.actions = list(actions)
+        self.summary = summary
+        self.steps = list(steps) if steps is not None else [None] * len(self.actions)
+        self.index = 0
+        self.provider = "plan"
+        self.model = "exact_actions"
+        self.route = "plan_actions"
+        self.last_usage: dict[str, Any] | None = None
+        # Screenshot/observation count and sent actions per plan step.
+        self.screens_by_step: dict[Any, int] = {}
+        self.actions_by_step: dict[Any, int] = {}
+        # True when generate slept on a scripted wait: the loop must read the
+        # screen again so the next action carries a fresh observation envelope.
+        self.slept = False
+        self.pending_step: Any = None
+
+    def retry(self) -> None:
+        """The last action was refused before any input: keep it for retry."""
+
+        if self.index > 0:
+            self.index -= 1
+
+    def generate(self, prompt: Any, **kwargs: Any) -> str:
+        while self.index < len(self.actions):
+            action = self.actions[self.index]
+            self.index += 1
+
+            if action.get("action") == "wait":
+                # A scripted pause is a real pause here, not a DeskDive
+                # action; the loop only sends keyboard and text actions.
+                try:
+                    seconds = float(action.get("seconds", 1.0))
+                except (TypeError, ValueError):
+                    seconds = 1.0
+
+                if seconds > 0:
+                    time.sleep(min(seconds, 10.0))
+                    self.slept = True
+                continue
+
+            step_id = self.steps[self.index - 1] if self.index <= len(self.steps) else None
+            self.pending_step = step_id
+
+            if step_id is not None:
+                self.screens_by_step[step_id] = (
+                    self.screens_by_step.get(step_id, 0) + 1
+                )
+                self.actions_by_step[step_id] = (
+                    self.actions_by_step.get(step_id, 0) + 1
+                )
+
+            return json.dumps(action, ensure_ascii=False)
+
+        return json.dumps(
+            {"action": "done", "summary": self.summary}, ensure_ascii=False
+        )
+
+
+def _verify_office_drawings(
+    job_path: Path,
+    payload: dict[str, Any],
+    entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Prove every routed drawing step exists in the saved file XML."""
+
+    results: list[dict[str, Any]] = []
+    build = payload.get("build") or {}
+    by_step = {
+        str(entry.get("step")): entry
+        for entry in build.get("steps") or []
+        if isinstance(entry, dict)
+    }
+
+    for entry in entries:
+        spec = entry.get("deskdive")
+        verify_spec = spec.get("verify") if isinstance(spec, dict) else None
+
+        if not isinstance(verify_spec, dict):
+            continue
+
+        path = job_path / "output" / Path(str(entry.get("file") or "")).name
+        kind = str(verify_spec.get("kind") or "")
+
+        if kind == "text_block":
+            result = drawing_verify.verify_text_block(
+                path,
+                str(verify_spec.get("text") or ""),
+                style=str(verify_spec.get("style") or ""),
+                alignment=str(verify_spec.get("alignment") or ""),
+            )
+        else:
+            result = drawing_verify.verify_drawing(
+                path,
+                kind,
+                text=str(verify_spec.get("text") or ""),
+                shape_name=str(verify_spec.get("shape_name") or ""),
+            )
+
+        result["step"] = entry.get("step")
+        results.append(result)
+        target = by_step.get(str(entry.get("step")))
+
+        if target is not None:
+            target["verify"] = result
+
+    if results:
+        payload["verify"] = results
+
+        try:
+            (job_path / "build.json").write_text(
+                json.dumps(build, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    return results
+
+
 def _finish_report_phase(
     job_path: Path,
     payload: dict[str, Any],
@@ -1589,6 +1812,7 @@ def run_desk_task(
     probe_ollama: Any = None,
     use_ai: bool | None = None,
     route_name: str | None = None,
+    report: bool = True,
 ) -> dict[str, Any]:
     """Run one desktop task in a job folder: observe, think, act, repeat."""
 
@@ -1691,8 +1915,32 @@ def run_desk_task(
                 ],
             }
 
+    scripted_actions: list[dict[str, Any]] = []
+    scripted_steps: list[Any] = []
+    specs = [
+        entry.get("deskdive") if isinstance(entry.get("deskdive"), dict) else {}
+        for entry in deskdive_entries
+    ]
+
+    if specs and all(spec.get("actions") for spec in specs):
+        # Every routed step carries exact Word actions from the plan.
+        for entry, spec in zip(deskdive_entries, specs):
+            for action in spec.get("actions") or []:
+                scripted_actions.append(action)
+                scripted_steps.append(entry.get("step"))
+
     chosen_route = None
     client = llm
+
+    if client is None and scripted_actions:
+        # The exact action path needs no model; the same loop still runs
+        # with the STOP check, review wait and step limit.
+        client = ScriptedActionLLM(
+            scripted_actions,
+            summary="Exact action path from the plan step executed.",
+            steps=scripted_steps,
+        )
+        route_name = "plan_actions"
 
     if client is None:
         if use_ai is False:
@@ -1742,13 +1990,17 @@ def run_desk_task(
     action_schema = ACTION_JSON_SCHEMA if local_model else None
 
     payload["model_route"] = route_name
-    tracked = cost.TrackingLLM(
-        client,
-        tracker,
-        route=route_name,
-        provider=provider,
-        model=model,
-    )
+    if isinstance(client, ScriptedActionLLM):
+        # Exact plan actions are not model calls: count no model usage.
+        tracked = client
+    else:
+        tracked = cost.TrackingLLM(
+            client,
+            tracker,
+            route=route_name,
+            provider=provider,
+            model=model,
+        )
 
     own_bridge = bridge is None
     active_bridge = bridge or DeskDiveBridge(job=job_path, env=env)
@@ -1965,6 +2217,35 @@ def run_desk_task(
                 )
                 break
 
+            if isinstance(client, ScriptedActionLLM) and client.slept:
+                # A scripted wait passed: read the screen again so the next
+                # action uses a fresh envelope and the right window.
+                client.slept = False
+
+                try:
+                    fresh = active_bridge.observe(
+                        max_size=list(OBSERVE_MAX_SIZE)
+                    )
+                except DeskDiveError:
+                    fresh = None
+
+                if isinstance(fresh, dict):
+                    observation = fresh
+                    fresh_path = fresh.get("image_path")
+
+                    if fresh_path:
+                        evidence.append(str(fresh_path))
+
+                    if str(fresh.get("image_base64") or ""):
+                        screenshots += 1
+                        tracker.add_screenshots(1)
+
+                        if client.pending_step is not None:
+                            client.screens_by_step[client.pending_step] = (
+                                client.screens_by_step.get(client.pending_step, 0)
+                                + 1
+                            )
+
             if action["action"] == "done":
                 final_summary = str(action.get("summary") or "")
                 verdict = _run_check_round(job_path, len(check_rounds) + 1, step)
@@ -2077,6 +2358,18 @@ def run_desk_task(
                 break
 
             desktop_action = to_desktop_action(action)
+
+            # DeskDive refuses typed text that holds newlines. Put the whole
+            # text block on the clipboard and paste it with one key action
+            # (word processor: line breaks and paragraph breaks come through).
+            if isinstance(desktop_action, dict) and "text" in desktop_action:
+                typed_text = str(desktop_action.get("text") or "")
+
+                if ("\n" in typed_text or "\r" in typed_text) and set_clipboard_text(
+                    typed_text
+                ):
+                    desktop_action = {"key": {"chord": ["ctrl", "v"]}}
+
             envelope = (observation.get("meta") or {}).get("envelope")
 
             try:
@@ -2245,15 +2538,22 @@ def run_desk_task(
                     and "unknown session state 'nack'" in str(exc)
                 )
 
+                # A scripted path gets a longer pause and a larger retry
+                # budget: the next window (for example a cold Word start) can
+                # take several seconds before it accepts input.
+                scripted_retry = isinstance(client, ScriptedActionLLM)
+                retry_budget = 5 if scripted_retry else MAX_REFRESH_REFUSALS
+
                 if (
                     (
                         exc.kind == "refused"
                         and exc.detail in REFRESH_REFUSALS
                     )
                     or transient_nack
-                ) and refresh_refusals <= MAX_REFRESH_REFUSALS:
+                ) and refresh_refusals <= retry_budget:
                     # The screen changed before DeskDive sent any input.
-                    # Read the screen again and let the model decide anew.
+                    # Read the screen again: a scripted path repeats the same
+                    # action, a model decides anew.
                     history.append(
                         {
                             "step": step,
@@ -2265,7 +2565,14 @@ def run_desk_task(
                             "error": str(exc),
                         }
                     )
-                    time.sleep(0.3 * refresh_refusals)
+                    retry_action = getattr(client, "retry", None)
+
+                    if callable(retry_action):
+                        retry_action()
+
+                    time.sleep(
+                        (1.2 if scripted_retry else 0.3) * refresh_refusals
+                    )
                     continue
 
                 status = STATUS_BY_KIND.get(exc.kind, "deskdive_error")
@@ -2339,6 +2646,50 @@ def run_desk_task(
         }
 
     if deskdive_entries:
+        if scripted_actions and isinstance(client, ScriptedActionLLM):
+            # Count round trips per task: no model calls for exact actions,
+            # one screenshot per loop step and one sent action per action.
+            task_counts: list[dict[str, Any]] = []
+
+            for entry in deskdive_entries:
+                number = entry.get("step")
+                run_info = {
+                    "model_calls": 0,
+                    "screenshots": client.screens_by_step.get(number, 0),
+                    "actions": client.actions_by_step.get(number, 0),
+                }
+                entry["run"] = run_info
+                task_counts.append({"step": number, **run_info})
+
+            payload["task_counts"] = task_counts
+            build = payload.get("build") or {}
+
+            try:
+                (job_path / "build.json").write_text(
+                    json.dumps(build, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+        # The saved file is read back with python-docx: the XML must hold
+        # the drawing object the step asked for. A failed verify fails the
+        # run cleanly and never lets a silent pass through.
+        verify_results = _verify_office_drawings(job_path, payload, deskdive_entries)
+        failed_verify = [item for item in verify_results if not item.get("ok")]
+
+        if failed_verify and status in {"done", "check_failed"}:
+            status = "verify_failed"
+            payload["status"] = status
+            payload["ok"] = False
+            error = "Drawing verify failed: " + str(
+                failed_verify[0].get("proof") or "no proof"
+            )[:400]
+            payload["error"] = error
+
+            if payload.get("check"):
+                payload["check"].setdefault("final", {})["status"] = status
+
         desk_info = payload.setdefault("deskdive", {"steps": []})
         desk_info.update(
             {
@@ -2352,15 +2703,24 @@ def run_desk_task(
         )
 
         if status == "done":
-            # The lab check passed after the Word work: now the report must
-            # state what Word really contains; the report check is strict.
-            _finish_report_phase(
-                job_path,
-                payload,
-                llm,
-                "Builder steps built by Python; DeskDive steps done in real "
-                "Word; the check passed; report.docx built and checked.",
-            )
+            if report:
+                # The lab check passed after the Word work: now the report
+                # must state what Word really contains; the report check is
+                # strict.
+                _finish_report_phase(
+                    job_path,
+                    payload,
+                    llm,
+                    "Builder steps built by Python; DeskDive steps done in "
+                    "real Word; the check passed; report.docx built and "
+                    "checked.",
+                )
+            else:
+                payload["summary"] = (
+                    "Exact Word action path done in real Word; the drawing "
+                    "verify passed; the check passed; report skipped by "
+                    "request."
+                )
 
     try:
         _write_task_report(job_path, payload)

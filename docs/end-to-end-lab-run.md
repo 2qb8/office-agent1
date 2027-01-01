@@ -102,3 +102,45 @@ build → own check → report text → report file → report check.
   when the file structure shows 0 (needs 2 for columns). Covered by tests
   in `tests/test_report_source.py` and the fake-server DeskDive-step tests
   in `tests/test_deskdive.py`.
+
+## Run: text block in one action plus one drawing task (Лаб 12 text + WordArt)
+
+- Date: 2027-01-01 (Asia/Novosibirsk, +07:00)
+- Job folder: `jobs/step8-draw12` (untracked; new folder, older jobs untouched)
+- What was tested: two tasks in one Word session — the whole article text
+  block (title, 3 paragraphs, GALLERY line) and the WordArt title
+  «Графические объекты в MS Word» (Лаб 12, задание 1, методичка страница 1).
+- Plan: step 1 builder makes an empty `Лаб12.docx`; step 2 text block:
+  exact `deskdive` path with picture `input/picture_1.png` (methodic page,
+  copied to `deskdive/step-2/picture_1.png`), one `type` action holding the
+  whole block with `\n` and `\n\n` breaks, then whole-block formatting
+  `Ctrl+A`, `Ctrl+Alt+1` (Heading 1), `Ctrl+E` (centre), Right, `Ctrl+S`;
+  verify `text_block` checks all 5 lines in order, style and alignment.
+  DeskDive refuses typed text with newlines (`input_unavailable`), so the
+  loop puts the block on the clipboard and sends ONE `Ctrl+V` key action;
+  paste brings in all paragraph breaks at once. Step 3 WordArt: Alt+N, W,
+  Right, Enter, text, Esc, Ctrl+S, Alt+F4; verify `wordart`.
+- Counts per task (in `build.json` `run` and `report.json` `task_counts`):
+  text block step 2 — 0 model calls, 14 screenshots, 9 actions;
+  WordArt step 3 — 0 model calls, 15 screenshots, 8 actions. Total 18 loop
+  steps, 30 screenshots, 27.1 s. No model calls: exact plan actions are not
+  wrapped in the cost tracker (before this fix it logged 13 fake calls).
+- Result: status `done`, ok true, 4/4 lab check passed, both verifies OK:
+  `Text block FOUND in Лаб12.docx: 5 of 5 line(s) in order; 5 paragraph(s);
+  0 line break(s) in XML; style Heading 1 on 5 of 5; alignment center on
+  5 of 5` and `WordArt FOUND in Лаб12.docx: 1 object(s) with text
+  «Графические объекты в MS Word»; preset textNoShape; XML drawing > anchor
+  > graphic > graphicData > wsp > bodyPr > prstTxWarp`. File structure:
+  7 paragraphs (2 empty), all Heading 1 and centred; 1 WordArt; 2 shapes.
+- Proof in file: `jobs/step8-draw12/output/Лаб12.docx` (29 834 bytes);
+  verify results in `jobs/step8-draw12/build.json` (steps 2 and 3 `verify`)
+  and `jobs/step8-draw12/run.log` (`Verify step 2 (text_block): OK`,
+  `Verify step 3 (wordart): OK`).
+- Screenshots: `jobs/step8-draw12/evidence/desktop/observe-001.jpg` …
+  `observe-030.jpg`; final text and WordArt in `observe-027.jpg`, clean
+  desktop after Word closed in `observe-030.jpg`. Runs before this one failed
+  because multiline `type` was refused and retried identically; fixes: refresh
+  the observation after a scripted wait, pause between retries, paste
+  multiline text with one Ctrl+V.
+- No `report.docx` (run with `--no-report`); Word was closed by the path
+  (`Alt+F4`) and the desktop was left clean.

@@ -1194,6 +1194,92 @@ class StepRoutingTests(unittest.TestCase):
         self.assertIn("Ctrl+S", goal)
 
 
+class ExactActionPathTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def make_plan(self, picture: str = "picture_1.png") -> dict:
+        plan = docx_plan(values=["заголовок 1: Введение"])
+        plan["steps"].append(
+            {
+                "step": 2,
+                "action": f"Заголовок WordArt в {DOCX_NAME}",
+                "details": "Вставить объект WordArt и ввести текст заголовка.",
+                "values": [],
+                "needs_person": False,
+                "deskdive": {
+                    "picture": picture,
+                    "target": "WordArt «Графические объекты в MS Word»",
+                    "menu": "Insert > WordArt (Alt, N, W)",
+                    "keys": ["alt+n", "w", "enter"],
+                    "actions": [
+                        {"action": "key", "keys": ["alt", "n"]},
+                        {"action": "key", "keys": ["w"]},
+                        {"action": "type", "text": "Графические объекты в MS Word"},
+                        {"action": "type", "text": "{file}"},
+                        {"action": "wait", "seconds": 0.5},
+                    ],
+                    "verify": {
+                        "kind": "wordart",
+                        "text": "Графические объекты в MS Word",
+                    },
+                },
+            }
+        )
+        return plan
+
+    def make_job(self, plan: dict) -> Path:
+        job = write_office_job(self.root / "exact", plan)
+        (job / "input").mkdir(exist_ok=True)
+        Image.new("RGB", (40, 60), (240, 240, 240)).save(
+            job / "input" / "picture_1.png"
+        )
+        return job
+
+    def test_exact_action_path_routes_and_copies_the_input_picture(self) -> None:
+        plan = self.make_plan()
+        job = self.make_job(plan)
+
+        result = office_build.build_job(job, plan)
+        entry = {item["step"]: item for item in result["steps"]}[2]
+
+        self.assertEqual(entry["status"], "deskdive")
+        self.assertIn("точный путь действий Word", entry["why"])
+        self.assertIn("точные действия Word", entry["features"])
+        spec = entry["deskdive"]
+        self.assertEqual(spec["picture_source"], "input/picture_1.png")
+        self.assertEqual(spec["picture_path"], "deskdive/step-2/picture_1.png")
+        copied = job / "deskdive" / "step-2" / "picture_1.png"
+        self.assertTrue(copied.is_file())
+        self.assertEqual(spec["menu"], "Insert > WordArt (Alt, N, W)")
+        self.assertEqual(spec["keys"], ["alt+n", "w", "enter"])
+        output = str((job / "output" / DOCX_NAME).resolve())
+        self.assertEqual(spec["actions"][3]["text"], output)
+        self.assertEqual(spec["actions"][0], {"action": "key", "keys": ["alt", "n"]})
+        self.assertEqual(spec["verify"], {"kind": "wordart", "text": "Графические объекты в MS Word"})
+        routed = [item for item in result["steps"] if item["status"] == "deskdive"]
+        goal = office_build.deskdive_goal(job, plan, routed)
+        self.assertIn("Insert > WordArt (Alt, N, W)", goal)
+        self.assertIn("alt+n, w, enter", goal)
+        self.assertIn("WordArt «Графические объекты в MS Word»", goal)
+        self.assertIn(str(copied.resolve()), goal)
+
+    def test_missing_input_picture_fails_the_step_without_inventing_one(self) -> None:
+        plan = self.make_plan(picture="nothing_here.png")
+        job = self.make_job(plan)
+
+        result = office_build.build_job(job, plan)
+        entry = {item["step"]: item for item in result["steps"]}[2]
+
+        self.assertEqual(entry["status"], "failed")
+        self.assertIn("nothing_here.png not found", entry["error"])
+        self.assertIn("never invented", entry["error"])
+        self.assertNotIn("deskdive", entry)
+        self.assertFalse(list((job / "deskdive").glob("**/nothing_here.png")))
+
+
 class DeskRoutingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()

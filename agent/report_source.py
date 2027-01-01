@@ -146,6 +146,10 @@ FACTS ONLY
   plain words that it is left to a person and why (use the «why» text).
   Do not describe the result of a skipped step. Do not write a list of
   literature or source entries unless the run facts have real ones.
+- If a DeskDive step has a «verify» proof in the build steps, quote that
+  proof in plain words: it comes from the saved file XML. If verify is not
+  ok or the run status is verify_failed, say the drawing object was not
+  found; never claim it is in the file.
 - The run facts have «features» counts from the real file structure
   (columns, wordart, text_boxes, shapes, formulas, tables, pictures).
   Never claim a feature is present when its count is 0. In particular do
@@ -594,6 +598,8 @@ def collect_facts(job: Path | str, now: float | None = None) -> dict[str, Any]:
                 "reason": entry.get("reason") or "",
                 "why": entry.get("why") or "",
                 "features": entry.get("features") or [],
+                "deskdive": entry.get("deskdive") or {},
+                "verify": entry.get("verify") or {},
                 "rejected": entry.get("rejected") or [],
                 "notes": entry.get("notes") or [],
             }
